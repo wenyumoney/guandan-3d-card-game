@@ -51,14 +51,14 @@ function wsServerPlugin(): Plugin {
               const result = rooms.joinRoom(msg.roomCode as string, msg.playerName as string, ws)
               if (!result.ok) { send(ws, { type: 'error', message: result.error! }); return }
               playerId = result.playerId!; roomCode = msg.roomCode as string
+              const base = { type: 'room_joined' as const, roomCode: roomCode!, playerId: playerId!, players: result.players!, seats: result.seats! }
               if (result.isMidGame) {
-                const sync = rooms.getGameSyncData(roomCode, playerId)
-                if (sync) send(ws, { type: 'game_sync', ...sync })
-                broadcastRoomUpdate(roomCode!)
+                // 中局重连 → 返回可选 AI 空座，客户端再 select_seat 接管
+                send(ws, { ...base, isMidGame: true, availableSeats: result.availableSeats! })
               } else {
-                send(ws, { type: 'room_joined', roomCode: roomCode!, playerId: playerId!, players: result.players!, seats: result.seats! })
-                broadcastRoomUpdate(roomCode!)
+                send(ws, base)
               }
+              broadcastRoomUpdate(roomCode!)
               break
             }
 
@@ -66,6 +66,10 @@ function wsServerPlugin(): Plugin {
               if (!roomCode || !playerId) { send(ws, { type: 'error', message: '请先加入房间' }); return }
               const r = rooms.selectSeat(roomCode, playerId, msg.seat as number)
               if (!r.ok) { send(ws, { type: 'error', message: r.error! }); return }
+              if (r.syncData) {
+                // 中局重连选座 → 发送 game_sync 恢复游戏
+                send(ws, { type: 'game_sync', ...r.syncData })
+              }
               broadcastRoomUpdate(roomCode)
               break
             }

@@ -27,12 +27,24 @@ export interface HudApi {
   onSort(cb: () => void): void
   onClear(cb: () => void): void
   setRoomCode(code: string): void
+  setConnectionState(state: 'connected' | 'reconnecting' | 'disconnected'): void
 }
 
 const SEAT_NAMES = ['你', '下家', '队友', '上家']
-const SEAT_ANCHOR: [string, string][] = [
+// 竖屏：上下宽、左右窄
+const SEAT_ANCHOR_PORTRAIT: [string, string][] = [
   ['50%', '82%'], ['92%', '46%'], ['50%', '15%'], ['8%', '46%'],
 ]
+// 横屏：上下窄、左右宽 — 上下座位更靠边，左右座位居中
+const SEAT_ANCHOR_LANDSCAPE: [string, string][] = [
+  ['50%', '88%'], ['90%', '50%'], ['50%', '8%'], ['10%', '50%'],
+]
+function getAnchors(): [string, string][] {
+  // 用 #app 的布局尺寸而非 window，适配 CSS transform 旋转
+  const app = document.getElementById('app')
+  if (!app) return SEAT_ANCHOR_LANDSCAPE
+  return app.clientWidth > app.clientHeight ? SEAT_ANCHOR_LANDSCAPE : SEAT_ANCHOR_PORTRAIT
+}
 
 export function createHud(root: HTMLElement): HudApi {
   const hud = document.createElement('div')
@@ -58,6 +70,7 @@ export function createHud(root: HTMLElement): HudApi {
       </span>
       <button id="btn-mute" class="mute" title="音乐/音效开关">🔊</button>
       <button id="btn-settings" class="mute" title="设置">⚙</button>
+      <button id="btn-orient" class="mute" title="切换横竖屏">🔄</button>
     </div>
     <div class="settings" id="hud-settings">
       <button id="btn-settings-close" class="settings-close" title="关闭">✕</button>
@@ -66,6 +79,16 @@ export function createHud(root: HTMLElement): HudApi {
         <button data-s="0.7">慢</button>
         <button data-s="1">正常</button>
         <button data-s="1.5">快</button>
+      </span></div>
+      <div class="srow"><span class="glabel">难度</span><span class="group diff">
+        <button data-d="easy">简单</button>
+        <button data-d="normal">普通</button>
+        <button data-d="hard">困难</button>
+      </span></div>
+      <div class="srow"><span class="glabel">画质</span><span class="group qual">
+        <button data-q="high">高</button>
+        <button data-q="medium">中</button>
+        <button data-q="low">低</button>
       </span></div>
     </div>
     <div class="msg" id="hud-msg"></div>
@@ -78,19 +101,37 @@ export function createHud(root: HTMLElement): HudApi {
       <button id="btn-play" class="primary">出牌</button>
     </div>
     <div class="banner" id="hud-banner"></div>
-    <div class="tricklog" id="hud-log" style="display:none"><div class="tricklog-inner"></div></div>`
+    <div class="conn-status" id="hud-conn-status" style="display:none">
+      <span class="conn-dot"></span>
+      <span class="conn-text">连接断开，重连中…</span>
+    </div>
+    <div class="reconnect-overlay" id="hud-reconnect" style="display:none">
+      <div class="reconnect-spinner"></div>
+      <div class="reconnect-text">网络中断 · AI 正在代打</div>
+      <div class="reconnect-sub">正在重连，请稍候…</div>
+    </div>
+    <div class="tricklog" id="hud-log" style="display:none"><div class="tricklog-inner"></div></div>
+    <div class="rotate-hint" id="rotate-hint">横屏体验更佳 ↗ 请横放手机</div>`
   root.appendChild(hud)
 
   const seatEls: HTMLDivElement[] = []
+  function updateSeatPositions(): void {
+    const anchors = getAnchors()
+    for (let s = 0; s < 4; s++) {
+      seatEls[s].style.left = anchors[s][0]
+      seatEls[s].style.top = anchors[s][1]
+    }
+  }
   for (let s = 0; s < 4; s++) {
     const el = document.createElement('div')
     el.className = 'seat'
-    el.style.left = SEAT_ANCHOR[s][0]
-    el.style.top = SEAT_ANCHOR[s][1]
     el.innerHTML = `<span class="sname">${SEAT_NAMES[s]}</span> <span class="cnt">27</span>`
     hud.appendChild(el)
     seatEls.push(el)
   }
+  updateSeatPositions()
+  // 监听横竖屏切换
+  window.matchMedia('(orientation: landscape)').addEventListener('change', updateSeatPositions)
 
   const $ = <T extends HTMLElement>(id: string): T => hud.querySelector(`#${id}`) as T
   const lvYou = $('hud-lv-you')
@@ -109,6 +150,7 @@ export function createHud(root: HTMLElement): HudApi {
   const btnSettings = $<HTMLButtonElement>('btn-settings')
   const settingsEl = $<HTMLDivElement>('hud-settings')
   const btnSettingsClose = $<HTMLButtonElement>('btn-settings-close')
+  const btnOrient = $<HTMLButtonElement>('btn-orient')
   const btnClear = $<HTMLButtonElement>('btn-clear')
   const roomCodeEl = $('hud-room-code')
   const btnLogToggle = $<HTMLButtonElement>('btn-log-toggle')
@@ -121,6 +163,33 @@ export function createHud(root: HTMLElement): HudApi {
   btnSettings.addEventListener('click', () => settingsEl.classList.toggle('show'))
   btnSettingsClose.addEventListener('click', () => settingsEl.classList.remove('show'))
   btnLogToggle.addEventListener('click', () => logEl.classList.toggle('show-mobile'))
+
+  // ── 横竖屏切换 ──
+  const updateOrientIcon = (): void => {
+    const type = screen.orientation?.type ?? ''
+    btnOrient.textContent = type.startsWith('landscape') ? '↺' : '🔄'
+  }
+  if (!screen.orientation?.lock) {
+    btnOrient.style.display = 'none' // 不支持则隐藏
+  } else {
+    updateOrientIcon()
+    screen.orientation.addEventListener('change', updateOrientIcon)
+    btnOrient.addEventListener('click', async () => {
+      try {
+        const current = screen.orientation.type
+        if (current.startsWith('landscape')) {
+          await screen.orientation.lock('portrait-primary')
+        } else {
+          if (!document.fullscreenElement) {
+            await document.documentElement.requestFullscreen()
+          }
+          await screen.orientation.lock('landscape-primary')
+        }
+      } catch {
+        // 用户取消或浏览器不支持 — 静默忽略
+      }
+    })
+  }
 
   const applyMuteIcon = (): void => {
     btnMute.textContent = muted ? '🔇' : '🔊'
@@ -191,6 +260,24 @@ export function createHud(root: HTMLElement): HudApi {
     onSort: (cb) => btnSort.addEventListener('click', cb),
     onClear: (cb) => btnClear.addEventListener('click', cb),
     setRoomCode: (code) => { roomCodeEl.textContent = `房间 ${code}` },
+    setConnectionState: (state) => {
+      const el = $<HTMLDivElement>('hud-conn-status')
+      const overlay = $<HTMLDivElement>('hud-reconnect')
+      if (state === 'connected') {
+        el.style.display = 'none'
+        if (overlay.style.display !== 'none') {
+          overlay.style.display = 'none'
+          msgEl.textContent = '✅ 网络已恢复，继续游戏'
+        }
+      } else {
+        el.style.display = 'flex'
+        const textEl = el.querySelector('.conn-text') as HTMLSpanElement
+        textEl.textContent = state === 'reconnecting' ? '连接断开，重连中…' : '连接已断开'
+        el.classList.toggle('blink', state === 'reconnecting')
+        // 重连中显示居中遮罩（AI 代打提示）
+        overlay.style.display = state === 'reconnecting' ? 'flex' : 'none'
+      }
+    },
     onMute: (cb) => btnMute.addEventListener('click', () => {
       muted = !muted
       applyMuteIcon()

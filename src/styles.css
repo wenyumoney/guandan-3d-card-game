@@ -6,18 +6,21 @@
   --teal: #21384a;
   --panel: rgba(20, 16, 12, 0.74);
 }
-* { box-sizing: border-box; }
-html, body { margin: 0; height: 100%; overflow: hidden; background: #120d09; overscroll-behavior: none; }
+* { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+html, body { margin: 0; height: 100%; overflow: hidden; background: #120d09; overscroll-behavior: none; -webkit-text-size-adjust: 100%; }
 :root {
   --safe-top: env(safe-area-inset-top, 0px);
   --safe-bottom: env(safe-area-inset-bottom, 0px);
+  --safe-left: env(safe-area-inset-left, 0px);
+  --safe-right: env(safe-area-inset-right, 0px);
 }
-#app { position: fixed; inset: 0; }
+#app { position: fixed; inset: 0; touch-action: manipulation; }
 canvas { display: block; touch-action: manipulation; }
+button { touch-action: manipulation; }
 
 #hud {
   position: fixed; inset: 0; pointer-events: none;
-  font-family: system-ui, "Microsoft YaHei", sans-serif; color: var(--ink);
+  font-family: system-ui, "HarmonyOS Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif; color: var(--ink);
   user-select: none;
 }
 
@@ -48,7 +51,7 @@ canvas { display: block; touch-action: manipulation; }
 #hud .topbar .sep { width: 1px; height: 18px; background: rgba(201,165,92,.3); }
 #hud .topbar #hud-turn { color: var(--ink); min-width: 92px; }
 #hud .topbar .group { display: inline-flex; gap: 5px; align-items: center; }
-#hud .topbar .glabel { font-size: 11px; color: rgba(244,236,216,.55); }
+#hud .topbar .glabel { font-size: 12px; color: rgba(244,236,216,.72); }
 #hud .topbar .group button {
   pointer-events: auto; cursor: pointer;
   padding: 3px 10px; border-radius: 6px; font-size: 12px;
@@ -63,6 +66,7 @@ canvas { display: block; touch-action: manipulation; }
   background: #2a1f16; border: 1px solid rgba(201,165,92,.5);
 }
 #hud .topbar .mute.off { opacity: .55; }
+#hud .topbar #btn-orient { display: none; }
 
 /* ── 座位铭牌 ── */
 #hud .seat {
@@ -88,6 +92,7 @@ canvas { display: block; touch-action: manipulation; }
   box-shadow: 0 2px 8px rgba(0,0,0,.4), inset 0 1px 0 rgba(230,207,149,.25);
   transition: transform .1s, box-shadow .15s;
 }
+#hud button:active { transform: scale(0.94); }
 #hud button:hover:not(:disabled) { transform: translateY(-1px); box-shadow: 0 4px 12px rgba(0,0,0,.5); }
 #hud button:disabled { opacity: .4; cursor: not-allowed; }
 #hud button.primary { background: linear-gradient(#93313f, var(--red)); }
@@ -121,9 +126,46 @@ canvas { display: block; touch-action: manipulation; }
   to { transform: scaleY(1); opacity: 1; }
 }
 
+/* ── 连接状态指示器 ── */
+#hud .conn-status {
+  position: absolute; top: calc(10px + var(--safe-top)); right: calc(10px + var(--safe-right));
+  display: flex; align-items: center; gap: 8px; pointer-events: none;
+  padding: 8px 16px; border-radius: 8px;
+  background: rgba(122, 34, 48, 0.88); border: 1px solid var(--gold);
+  color: var(--gold-hi); font-size: 13px; font-weight: 600;
+  box-shadow: 0 2px 12px rgba(0,0,0,.5);
+  z-index: 50;
+}
+#hud .conn-status .conn-dot {
+  width: 10px; height: 10px; border-radius: 50%;
+  background: var(--gold-hi);
+}
+#hud .conn-status.blink .conn-dot {
+  animation: conn-pulse 1s ease-in-out infinite;
+}
+/* 网络中断居中遮罩（AI 代打提示） */
+#hud .reconnect-overlay {
+  position: absolute; inset: 0; z-index: 60;
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px;
+  background: rgba(10, 8, 6, 0.72); backdrop-filter: blur(2px);
+  pointer-events: none;
+}
+#hud .reconnect-spinner {
+  width: 44px; height: 44px; border-radius: 50%;
+  border: 4px solid rgba(201,165,92,.25); border-top-color: var(--gold-hi);
+  animation: reconnect-spin 1s linear infinite;
+}
+@keyframes reconnect-spin { to { transform: rotate(360deg) } }
+#hud .reconnect-text { font-size: 18px; font-weight: 700; color: var(--gold-hi); letter-spacing: 2px; }
+#hud .reconnect-sub { font-size: 13px; color: rgba(244,236,216,.65); }
+@keyframes conn-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.3; }
+}
+
 /* ── 出牌记录面板 ── */
 #hud .tricklog {
-  position: absolute; right: 10px; top: 60px; bottom: 120px;
+  position: absolute; right: calc(10px + var(--safe-right)); top: calc(60px + var(--safe-top)); bottom: calc(120px + var(--safe-bottom));
   width: 220px; overflow: hidden; pointer-events: none;
 }
 #hud .tricklog .tricklog-inner {
@@ -141,7 +183,7 @@ canvas { display: block; touch-action: manipulation; }
 
 /* ── 设置面板 ── */
 #hud .settings {
-  position: absolute; top: 62px; left: 50%; transform: translateX(-50%);
+  position: absolute; top: calc(62px + var(--safe-top)); left: 50%; transform: translateX(-50%);
   display: none; flex-direction: column; gap: 10px;
   padding: 12px 18px; border-radius: 10px; pointer-events: auto;
   background: var(--panel); border: 1px solid var(--gold);
@@ -162,12 +204,30 @@ canvas { display: block; touch-action: manipulation; }
 }
 #hud .settings .settings-close:hover { color: var(--ink); }
 
+/* ── 旋转提示（竖屏手持时提示横放手机）── */
+#hud .rotate-hint {
+  display: none;
+  position: absolute; top: calc(56px + var(--safe-top)); left: 50%;
+  transform: translateX(-50%);
+  pointer-events: none; z-index: 40;
+  padding: 10px 22px; border-radius: 999px;
+  background: rgba(18,13,9,.85); border: 1px solid var(--gold);
+  color: var(--gold-hi); font-size: 15px; letter-spacing: 1px;
+  box-shadow: 0 4px 18px rgba(0,0,0,.5);
+}
+@keyframes hint-fade {
+  0% { opacity: 0; transform: translate(-50%, -8px); }
+  12% { opacity: 1; transform: translate(-50%, 0); }
+  78% { opacity: 1; }
+  100% { opacity: 0; visibility: hidden; }
+}
+
 /* ── 开局菜单 ── */
 #menu {
   position: fixed; inset: 0; z-index: 10;
   display: flex; align-items: center; justify-content: center;
   background: radial-gradient(ellipse at 50% 40%, rgba(42,31,22,.88), rgba(18,13,9,.96));
-  font-family: system-ui, "Microsoft YaHei", sans-serif; color: var(--ink);
+  font-family: system-ui, "HarmonyOS Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif; color: var(--ink);
   user-select: none;
 }
 #menu .menu-card {
@@ -191,6 +251,7 @@ canvas { display: block; touch-action: manipulation; }
   transition: transform .1s, box-shadow .15s;
 }
 #menu button:hover { transform: translateY(-1px); box-shadow: 0 4px 12px rgba(0,0,0,.4); }
+#menu button:active { transform: scale(0.95); }
 #menu .menu-diff { display: flex; gap: 10px; justify-content: center; margin-bottom: 20px; }
 #menu .menu-diff button { padding: 7px 18px; font-size: 14px; }
 #menu .menu-diff button.active { background: linear-gradient(#93313f, var(--red)); color: var(--gold-hi); border-color: var(--gold-hi); }
@@ -231,33 +292,63 @@ canvas { display: block; touch-action: manipulation; }
 #menu .menu-help-close { display: block; margin: 16px auto 0; padding: 8px 34px; }
 #menu .menu-online {
   display: block; margin: 10px auto;
-  padding: 8px 24px; border-radius: 8px; cursor: pointer;
+  padding: 9px 28px; border-radius: 8px; cursor: pointer;
   font-size: 15px; font-family: "KaiTi","STKaiti",serif;
-  background: transparent; color: var(--gold);
-  border: 1px solid rgba(201,165,92,.5);
+  background: linear-gradient(#3a2a1c, #2a1d12);
+  color: var(--gold-hi);
+  border: 1px solid var(--gold);
   transition: background .2s, color .2s, border-color .2s;
 }
-#menu .menu-online:hover { background: rgba(201,165,92,.15); border-color: var(--gold-hi); color: var(--gold-hi); }
+#menu .menu-online:hover { background: linear-gradient(#4a3626, #352416); border-color: var(--gold-hi); color: #fff2cf; }
 
 /* ── 联机大厅 ── */
 #lobby {
   position: fixed; inset: 0; z-index: 200;
   display: flex; align-items: center; justify-content: center;
   background: rgba(10,8,6,.92);
-  font-family: system-ui, "Microsoft YaHei", sans-serif; color: var(--ink);
+  font-family: system-ui, "HarmonyOS Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif; color: var(--ink);
 }
 #lobby .lobby-container {
   width: 520px; max-width: 94vw; padding: 30px;
+  max-height: calc(100vh - 24px); overflow-y: auto; /* 短屏（手机横屏）超高时滚动而非溢出 */
   border-radius: 14px;
   background: linear-gradient(160deg, rgba(30,22,14,.97), rgba(18,14,9,.97));
   border: 2px solid var(--gold);
   box-shadow: 0 6px 36px rgba(0,0,0,.7), inset 0 0 0 1px rgba(201,165,92,.2);
 }
 #lobby .lobby-title {
-  margin: 0 0 18px; text-align: center;
-  font-family: "KaiTi","STKaiti",serif; font-size: 28px;
+  margin: 0; text-align: center;
+  font-family: "KaiTi","STKaiti",serif; font-size: 26px;
   color: var(--gold-hi); letter-spacing: 4px;
 }
+#lobby .lobby-head {
+  display: flex; align-items: center; justify-content: space-between;
+  margin-bottom: 18px;
+}
+#lobby .conn-badge {
+  font-size: 12px; padding: 3px 10px; border-radius: 999px;
+  border: 1px solid rgba(244,236,216,.25); color: rgba(244,236,216,.55);
+  background: rgba(0,0,0,.25); white-space: nowrap;
+}
+#lobby .conn-badge.connected { border-color: rgba(63,157,126,.6); color: #6fc3a6; }
+#lobby .conn-badge.reconnecting { border-color: rgba(201,165,92,.6); color: var(--gold-hi); animation: conn-pulse 1.2s ease-in-out infinite; }
+#lobby .conn-badge.disconnected { border-color: rgba(194,90,69,.6); color: #e0957f; }
+@keyframes conn-pulse { 0%,100% { opacity: 1 } 50% { opacity: .45 } }
+
+/* 房间码大显示 */
+#lobby .room-code-bar {
+  display: flex; align-items: center; justify-content: center; gap: 14px;
+  margin-bottom: 6px;
+}
+#lobby .room-code-label { font-size: 12px; color: rgba(244,236,216,.5); letter-spacing: 2px; }
+#lobby .room-code-big {
+  font-family: "Consolas","Menlo",monospace; font-size: 34px; font-weight: 700;
+  letter-spacing: 8px; color: var(--gold-hi);
+  text-shadow: 0 0 18px rgba(201,165,92,.45);
+  background: rgba(0,0,0,.35); border: 1px solid rgba(201,165,92,.4); border-radius: 10px;
+  padding: 6px 18px;
+}
+#lobby .room-code-tip { text-align: center; font-size: 11px; color: rgba(244,236,216,.4); margin: 0 0 6px; }
 #lobby .lobby-actions { display: flex; flex-direction: column; gap: 10px; margin-bottom: 12px; }
 #lobby .lobby-join-row { display: flex; gap: 8px; }
 #lobby .lobby-join-row input {
@@ -271,11 +362,13 @@ canvas { display: block; touch-action: manipulation; }
   background: rgba(0,0,0,.35); color: var(--ink); border: 1px solid rgba(201,165,92,.4); font-size: 14px;
 }
 #lobby .lobby-btn {
-  padding: 10px 20px; border-radius: 8px; cursor: pointer; font-size: 15px;
+  padding: 10px 20px; min-height: 44px; border-radius: 8px; cursor: pointer; font-size: 15px;
   background: #2a1f16; color: var(--ink); border: 1px solid rgba(201,165,92,.5);
   transition: background .15s, border-color .15s;
 }
 #lobby .lobby-btn:hover { border-color: var(--gold-hi); }
+#lobby .lobby-btn:active { transform: scale(0.96); }
+#lobby .seat-slot:active { background: rgba(201,165,92,.2); }
 #lobby .lobby-btn.primary { background: var(--red); color: var(--ink); font-weight: 700; }
 #lobby .lobby-btn.primary:hover { background: #8e2a38; }
 #lobby .lobby-btn:disabled { opacity: .4; cursor: not-allowed; }
@@ -290,8 +383,8 @@ canvas { display: block; touch-action: manipulation; }
     ".    n ."
     "w    . e"
     ".    s .";
-  grid-template-columns: 100px 100px 100px;
-  grid-template-rows: 100px 100px 100px;
+  grid-template-columns: repeat(3, minmax(80px, 100px));
+  grid-template-rows: repeat(3, minmax(80px, 100px));
   gap: 12px; justify-content: center; margin: 18px 0;
 }
 #lobby .seat-grid .seat-slot { grid-area: unset; }
@@ -309,7 +402,12 @@ canvas { display: block; touch-action: manipulation; }
 }
 #lobby .seat-slot:hover { border-color: var(--gold-hi); background: rgba(201,165,92,.1); }
 #lobby .seat-slot.occupied { border-style: solid; border-color: var(--teal); background: rgba(33,56,74,.35); }
-#lobby .seat-slot.occupied.mine { border-color: var(--gold-hi); background: rgba(122,34,48,.35); }
+#lobby .seat-slot.occupied.mine { border-color: var(--gold-hi); background: rgba(122,34,48,.35); box-shadow: 0 0 14px rgba(201,165,92,.3); }
+#lobby .seat-slot.occupied.mine::before {
+  content: '你'; position: absolute; top: 4px; left: 6px;
+  font-size: 11px; font-weight: 700; color: var(--ink);
+  background: var(--gold-hi); border-radius: 4px; padding: 1px 5px;
+}
 #lobby .seat-slot:disabled { cursor: not-allowed; opacity: .4; }
 #lobby .seat-slot:disabled:hover { border-color: var(--gold-lo); background: transparent; }
 #lobby .seat-slot .seat-dir { font-size: 18px; font-weight: 700; color: var(--gold); }
@@ -329,6 +427,21 @@ canvas { display: block; touch-action: manipulation; }
 #lobby .lobby-copy-btn.copied { border-color: var(--teal); color: var(--teal); background: rgba(33,56,74,.3); }
 #lobby .lobby-player-list { display: flex; gap: 8px; flex-wrap: wrap; justify-content: center; margin-bottom: 12px; }
 #lobby .player-tag { padding: 3px 12px; border-radius: 12px; font-size: 13px; background: rgba(201,165,92,.15); color: var(--gold); }
+#lobby .player-tag.mine { background: rgba(122,34,48,.5); color: var(--gold-hi); border: 1px solid rgba(201,165,92,.4); }
+#lobby .lobby-room { animation: lobby-in .3s ease-out; }
+@keyframes lobby-in { from { opacity: 0; transform: translateY(10px) } to { opacity: 1; transform: none } }
+
+/* 紧凑横屏（手机横屏）：压缩大厅内边距，避免垂直溢出 */
+@media (max-height: 560px) and (orientation: landscape) {
+  #lobby .lobby-container { padding: 16px; }
+  #lobby .lobby-head { margin-bottom: 10px; }
+  #lobby .lobby-title { font-size: 22px; }
+  #lobby .lobby-actions { gap: 8px; margin-bottom: 8px; }
+  #lobby .lobby-name-row { margin-bottom: 6px; }
+  #lobby .seat-grid { margin: 10px 0; gap: 8px; }
+  #lobby .lobby-btn { min-height: 44px; }
+  #lobby .lobby-status { margin-top: 6px; }
+}
 
 /* ══════════════════════════════════════════
    移动端响应式
@@ -336,9 +449,9 @@ canvas { display: block; touch-action: manipulation; }
 @media (max-width: 768px) {
   /* 顶栏：缩小字号，允许横向滚动 */
   #hud .topbar {
-    top: 6px; padding: 6px 10px; gap: 8px;
+    top: calc(6px + var(--safe-top)); padding: 6px 10px; gap: 8px;
     font-size: 11px; border-radius: 6px;
-    left: 8px; right: 8px; transform: none;
+    left: calc(8px + var(--safe-left)); right: calc(8px + var(--safe-right)); transform: none;
     max-width: calc(100vw - 16px); overflow-x: auto;
     white-space: nowrap;
   }
@@ -351,19 +464,38 @@ canvas { display: block; touch-action: manipulation; }
   #hud .topbar #hud-turn { min-width: 64px; font-size: 11px; }
   #hud .topbar .group button { padding: 3px 7px; font-size: 10px; }
   #hud .topbar .mute { padding: 3px 6px; font-size: 13px; }
+  #hud .topbar #btn-orient { display: inline-block; }
+  /* 移动端顶栏精简：难度/画质收进设置面板 */
+  #hud .topbar .diff, #hud .topbar .qual { display: none; }
 
   /* 座位铭牌：缩小 */
   #hud .seat { padding: 2px 8px; font-size: 11px; border-radius: 6px; }
+  #hud .seat.active { box-shadow: 0 0 18px rgba(201,165,92,.7); }
 
-  /* 控制按钮：确保触控尺寸 */
-  #hud button { padding: 12px 20px; font-size: 15px; min-height: 44px; }
-  #hud button.sort { padding: 10px 14px; }
-  #hud button.log-toggle { display: inline-block; padding: 8px 10px; font-size: 16px; min-height: 36px; }
-  #hud .controls { bottom: 12px; gap: 8px; }
+  /* 控制按钮：大按钮操作台 + 出牌键金边发光 */
+  #hud .controls { bottom: calc(12px + var(--safe-bottom)); gap: 10px; }
+  #hud .controls button {
+    padding: 12px 24px; font-size: 17px; min-height: 52px;
+  }
+  #hud .controls button.sort { min-height: 42px; padding: 8px 14px; font-size: 14px; }
+  #hud .controls button.log-toggle { min-height: 42px; padding: 8px 12px; font-size: 16px; }
+  #hud .controls #btn-play {
+    min-width: 108px; font-size: 19px; letter-spacing: 3px;
+    background: linear-gradient(#a8394a, var(--red));
+    border-color: var(--gold-hi);
+    box-shadow: 0 0 18px rgba(201,165,92,.35), 0 3px 12px rgba(0,0,0,.5), inset 0 1px 0 rgba(230,207,149,.35);
+  }
+  #hud .controls button:active { filter: brightness(1.15); }
+  #hud .controls #btn-play:not(:disabled):active { transform: scale(.93); }
+
+  /* 设置面板移动端：触控尺寸 + 宽度适配 */
+  #hud .settings { max-width: min(92vw, 420px); width: 100%; }
+  #hud .settings .group button { min-height: 44px; padding: 6px 16px; font-size: 14px; }
+  #hud .settings .srow { gap: 8px; }
 
   /* 出牌记录：移动端默认隐藏 */
   #hud .tricklog { display: none; }
-  #hud .tricklog.show-mobile { display: block; right: 4px; top: 56px; bottom: 100px; width: 160px; }
+  #hud .tricklog.show-mobile { display: block; right: calc(4px + var(--safe-right)); top: calc(56px + var(--safe-top)); bottom: calc(100px + var(--safe-bottom)); width: 160px; }
   #hud .tricklog .tricklog-inner { font-size: 16px; }
 
   /* 结算弹窗 */
@@ -371,7 +503,7 @@ canvas { display: block; touch-action: manipulation; }
   #hud .banner .banner-scroll b { font-size: 18px; }
 
   /* 消息 */
-  #hud .msg { bottom: 68px; font-size: 12px; }
+  #hud .msg { bottom: calc(68px + var(--safe-bottom)); font-size: 12px; }
 
   /* 菜单：全宽 */
   #menu .menu-card { padding: 24px 20px; border-radius: 10px; margin: 0 12px; }
@@ -398,11 +530,32 @@ canvas { display: block; touch-action: manipulation; }
   #lobby .seat-slot .seat-desc { font-size: 9px; }
   #lobby .lobby-btn { padding: 10px 16px; font-size: 14px; }
   #lobby .lobby-join-row input { font-size: 14px; padding: 6px 8px; }
+
+  /* 移动端菜单：全宽 + 大开始键 */
+  #menu .menu-card { padding: 28px 22px; }
+  #menu .menu-title { font-size: 48px; letter-spacing: 10px; }
+  #menu .menu-sub { font-size: 13px; }
+  #menu .menu-diff button { min-height: 46px; padding: 8px 18px; font-size: 14px; }
+  #menu .menu-start {
+    min-height: 60px; width: min(78vw, 320px); font-size: 20px;
+    letter-spacing: 6px; border-radius: 12px; margin-bottom: 14px;
+  }
+  #menu .menu-online, #menu .menu-help-btn { min-height: 44px; }
+  #menu .menu-help-card { max-width: 96vw; max-height: 86vh; }
+
+  /* 移动端大厅：纵向滚动 + 大按钮 */
+  #lobby .lobby-container { max-height: 92vh; overflow-y: auto; padding: 22px 18px; }
+  #lobby .lobby-title { font-size: 26px; letter-spacing: 3px; }
+  #lobby .lobby-btn { min-height: 50px; padding: 12px 18px; font-size: 16px; }
+  #lobby .lobby-actions { gap: 12px; }
+  #lobby .lobby-join-row input { min-height: 50px; font-size: 16px; padding: 8px 10px; }
+  #lobby .lobby-name-row input { min-height: 44px; font-size: 15px; }
+  #lobby .seat-slot { min-height: 74px; }
 }
 
 @media (max-width: 480px) {
   #hud .topbar {
-    top: 3px; padding: 4px 6px; gap: 5px;
+    top: calc(3px + var(--safe-top)); padding: 4px 6px; gap: 5px;
     font-size: 10px; border-radius: 4px;
   }
   #hud .topbar .brand { font-size: 13px; padding-right: 5px; letter-spacing: 0; }
@@ -411,7 +564,11 @@ canvas { display: block; touch-action: manipulation; }
   #hud .topbar .mute { padding: 2px 4px; font-size: 11px; }
 
   #hud button { padding: 10px 14px; font-size: 14px; min-height: 40px; }
-  #hud .controls { bottom: 8px; gap: 6px; }
+  #hud .controls { bottom: calc(8px + var(--safe-bottom)); gap: 8px; }
+  #hud .controls button { padding: 10px 18px; font-size: 15px; min-height: 48px; }
+  #hud .controls button.sort { min-height: 40px; padding: 7px 12px; font-size: 13px; }
+  #hud .controls button.log-toggle { min-height: 40px; }
+  #hud .controls #btn-play { min-width: 96px; font-size: 18px; letter-spacing: 2px; }
 
   #hud .seat { padding: 2px 6px; font-size: 10px; }
 
@@ -426,4 +583,118 @@ canvas { display: block; touch-action: manipulation; }
   }
   #lobby .seat-slot .seat-dir { font-size: 12px; }
   #lobby .seat-slot .seat-name { font-size: 10px; }
+}
+
+/* ══════════════════════════════════════════
+   横屏适配
+   ══════════════════════════════════════════ */
+@media (orientation: landscape) and (max-height: 600px) {
+  /* ── 顶栏：极致紧凑 ── */
+  #hud .topbar {
+    top: calc(4px + var(--safe-top)); padding: 3px 8px; gap: 4px;
+    font-size: 10px; border-radius: 5px;
+    left: 50%; right: auto; transform: translateX(-50%);
+    max-width: 75vw;
+  }
+  #hud .topbar .brand {
+    font-size: 13px; letter-spacing: 1px; padding-right: 5px;
+  }
+  #hud .topbar .stat { font-size: 9px; }
+  #hud .topbar .stat b { font-size: 11px; }
+  #hud .topbar .sep { height: 10px; }
+  #hud .topbar #hud-turn { min-width: 52px; font-size: 9px; }
+  #hud .topbar .group button { padding: 2px 5px; font-size: 9px; }
+  #hud .topbar .mute { padding: 2px 4px; font-size: 10px; }
+  #hud .topbar #btn-orient { display: inline-block; }
+  #hud .topbar .room-code { font-size: 9px; padding: 1px 5px; margin: 0 4px; }
+  #hud .topbar .glabel { font-size: 8px; }
+  /* 大横屏手机（宽度>768 不进 768 断点）顶栏同样精简：难度/画质收进设置 */
+  #hud .topbar .diff, #hud .topbar .qual { display: none; }
+
+  /* ── 座位铭牌 ── */
+  #hud .seat { padding: 1px 6px; font-size: 9px; border-radius: 4px; }
+
+  /* ── 底部控制 ── */
+  #hud .controls { bottom: calc(6px + var(--safe-bottom)); gap: 8px; }
+  #hud button { padding: 6px 12px; font-size: 12px; min-height: 36px; border-radius: 6px; }
+  #hud button.sort { padding: 6px 8px; font-size: 11px; }
+  #hud button.log-toggle { padding: 6px 6px; font-size: 14px; min-height: 30px; }
+  #hud .controls button { padding: 8px 16px; font-size: 14px; min-height: 44px; }
+  #hud .controls button.sort { min-height: 36px; padding: 6px 10px; font-size: 12px; }
+  #hud .controls button.log-toggle { min-height: 36px; }
+  #hud .controls #btn-play { min-width: 92px; font-size: 17px; letter-spacing: 2px; }
+  #hud .msg { bottom: calc(52px + var(--safe-bottom)); font-size: 10px; }
+
+  /* ── 出牌记录 ── */
+  #hud .tricklog { right: calc(4px + var(--safe-right)); top: calc(42px + var(--safe-top)); bottom: calc(65px + var(--safe-bottom)); width: 140px; }
+  #hud .tricklog .tricklog-inner { font-size: 14px; line-height: 1.6; }
+
+  /* ── 结算弹窗 ── */
+  #hud .banner .banner-scroll { padding: 12px 20px; font-size: 14px; }
+  #hud .banner .banner-scroll b { font-size: 15px; }
+
+  /* ── 设置面板 ── */
+  #hud .settings { top: calc(46px + var(--safe-top)); padding: 8px 12px; font-size: 11px; gap: 6px; }
+
+  /* ── 菜单 ── */
+  #menu .menu-card { padding: 16px 32px; margin: 0 20px; }
+  #menu .menu-title { font-size: 36px; letter-spacing: 8px; }
+  #menu .menu-sub { font-size: 11px; margin: 4px 0 10px; }
+  #menu .menu-start { padding: 10px 40px; font-size: 15px; letter-spacing: 4px; min-height: 52px; }
+  #menu .menu-diff { gap: 4px; margin-bottom: 10px; }
+  #menu .menu-diff button { padding: 5px 10px; font-size: 12px; }
+  #menu .menu-help-card { max-width: 90vw; max-height: 75vh; padding: 14px 20px; font-size: 12px; }
+  #menu .menu-help-card h2 { font-size: 18px; }
+  #menu .menu-help-card h3 { font-size: 13px; }
+
+  /* ── 大厅 ── */
+  #lobby .lobby-container {
+    width: auto; max-width: 92vw; max-height: 85vh; overflow-y: auto;
+    padding: 14px 20px; border-radius: 10px;
+  }
+  #lobby .lobby-title { font-size: 20px; margin-bottom: 10px; letter-spacing: 2px; }
+  #lobby .lobby-actions { gap: 6px; margin-bottom: 8px; }
+  #lobby .lobby-join-row input { font-size: 13px; padding: 5px 8px; }
+  #lobby .lobby-btn { padding: 6px 14px; font-size: 13px; }
+  #lobby .lobby-name-row { margin-bottom: 6px; font-size: 12px; }
+  #lobby .lobby-name-row input { font-size: 12px; padding: 3px 8px; width: 100px; }
+  #lobby .seat-grid {
+    grid-template-columns: repeat(3, min(56px, 12vh));
+    grid-template-rows: repeat(3, min(56px, 12vh));
+    gap: 6px; margin: 10px 0;
+  }
+  #lobby .seat-slot { font-size: 10px; }
+  #lobby .seat-slot .seat-dir { font-size: 12px; }
+  #lobby .seat-slot .seat-name { font-size: 10px; }
+  #lobby .seat-slot .seat-desc { font-size: 8px; }
+  #lobby .lobby-status { font-size: 11px; margin: 6px 0 0; }
+  #lobby .lobby-copy-btn { font-size: 11px; padding: 2px 6px; }
+  #lobby .lobby-back { margin: 8px auto 0; padding: 4px 12px; font-size: 11px; }
+
+}
+
+/* ══════════════════════════════════════════
+   移动端竖屏 → 强制横屏（CSS 旋转）
+   ══════════════════════════════════════════ */
+@media (max-width: 768px) and (orientation: portrait) {
+  #app {
+    position: fixed;
+    top: 0;
+    left: 100vw;
+    width: 100vh;
+    height: 100vw;
+    transform: rotate(90deg);
+    transform-origin: top left;
+    overflow: hidden;
+    /* CSS 旋转后坐标轴交换：安全区需映射到正确边缘
+       #app 的 top → 视口 right，bottom → 视口 left，left → 视口 top，right → 视口 bottom */
+    --safe-top: env(safe-area-inset-right, 0px);
+    --safe-bottom: env(safe-area-inset-left, 0px);
+    --safe-left: env(safe-area-inset-top, 0px);
+    --safe-right: env(safe-area-inset-bottom, 0px);
+  }
+  /* 确保 #hud 内所有元素使用 #app 层级的 safe 变量 */
+  #hud { --safe-top: inherit; --safe-bottom: inherit; --safe-left: inherit; --safe-right: inherit; }
+  /* 竖屏手持 → 提示横放手机（4.5s 自动淡出） */
+  #hud .rotate-hint { display: block; animation: hint-fade 4.5s ease forwards; }
 }

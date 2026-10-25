@@ -9,6 +9,10 @@ import { Tweens, easeOutBack, easeOutCubic, easeInOutCubic } from './tween'
 export const SEAT_POS: readonly [number, number][] = [
   [0, 3.4], [3.4, 0], [0, -3.4], [-3.4, 0],
 ]
+/** 出牌槽位相对座位方向的距离系数：0.58→0.35 向桌心收拢，缩小深度跨度、避免与手牌重叠 */
+const SLOT_RADIUS = 0.35
+/** 打出的牌相对原生牌面缩放（屏幕测量：7% 屏高太小→1.9×≈13% 屏高，与手牌主次分明） */
+const PLAY_CARD_SCALE = 1.9
 const SEAT_NAME = ['你', '下家', '队友', '上家']
 
 export interface TableView {
@@ -23,6 +27,8 @@ export interface TableView {
   tributeFly(from: Seat, to: Seat, card: Card, onDone?: () => void): void
   /** 发牌飞散点缀（面朝下飞向四家再消失）。 */
   dealFlourish(): void
+  /** 中央出牌区组（调试/测量用）。 */
+  getPlayGroup(): THREE.Group
 }
 
 /** 国风 3D 牌桌：宣纸远景 + 红木圆桌 + 云锦绒面 + 宫灯 + 中央出牌区。 */
@@ -59,14 +65,7 @@ export function createTable(scene: THREE.Scene, tweens: Tweens): TableView {
   feltMesh.position.y = 0.02
   group.add(feltMesh)
 
-  // 中央出牌区金环
-  const ring = new THREE.Mesh(
-    new THREE.TorusGeometry(1.85, 0.045, 12, 80),
-    new THREE.MeshStandardMaterial({ color: 0xc9a55c, emissive: 0x6b4e1e, roughness: 0.35, metalness: 0.8 }),
-  )
-  ring.rotation.x = -Math.PI / 2
-  ring.position.y = 0.04
-  group.add(ring)
+  // 中央出牌区金环（用户要求去掉桌面中间图案，已移除）
 
   // 宫灯（发光，供 bloom 拾取）
   const lanternMat = new THREE.MeshStandardMaterial({ color: 0x8a1f22, emissive: 0xff7a2c, emissiveIntensity: 1.5, roughness: 0.4 })
@@ -125,12 +124,13 @@ export function createTable(scene: THREE.Scene, tweens: Tweens): TableView {
   const showPlay = (cards: Card[], seat: Seat, onDone?: () => void): void => {
     clearSlot(seat) // 只替换该家自己的上一手，别家保留
     const [seatX, seatZ] = SEAT_POS[seat]
-    const px = seatX * 0.58 // 落点：座位与桌心之间
-    const pz = seatZ * 0.58
-    const spread = CARD_W * 0.72
+    const px = seatX * SLOT_RADIUS // 落点：座位与桌心之间（靠桌心）
+    const pz = seatZ * SLOT_RADIUS
+    const spread = CARD_W * 0.72 * PLAY_CARD_SCALE
     const startX = (-(cards.length - 1) / 2) * spread
     cards.forEach((card, i) => {
       const m = createCardMesh(card)
+      m.scale.setScalar(PLAY_CARD_SCALE)
       const fx = px + startX + i * spread
       const fz = pz
       // 起点：从该家座位方向飞入（闭包捕获，避免读写同变量）
@@ -215,5 +215,5 @@ export function createTable(scene: THREE.Scene, tweens: Tweens): TableView {
     })
   }
 
-  return { group, showPlay, clearAllPlays, dealFlourish, shownCards: () => slots.reduce((n, g) => n + g.children.length, 0), tributeFly }
+  return { group, showPlay, clearAllPlays, dealFlourish, shownCards: () => slots.reduce((n, g) => n + g.children.length, 0), tributeFly, getPlayGroup: () => playGroup }
 }

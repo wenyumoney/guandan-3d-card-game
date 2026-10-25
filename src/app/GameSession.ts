@@ -261,6 +261,11 @@ export class GameSession {
     for (const r of trib.returns) if (r.from !== 0) fly(r, '还贡')
   }
 
+  /** 人类手里是否还有可还贡的 ≤10 非王牌（无则退化为还最小牌，避免死锁）。 */
+  private hasReturnableCard(): boolean {
+    return this.round.hands[0].some((c) => c.suit !== 'JOKER' && straightValue(c) <= 10)
+  }
+
   private enterReturnPhase(to: Seat): void {
     this.phase = 'return'
     const returnable = this.round.hands[0].filter((c) => c.suit !== 'JOKER' && straightValue(c) <= 10)
@@ -268,7 +273,10 @@ export class GameSession {
     this.deps.hand.setPlayable(ids.size > 0 ? ids : null)
     this.deps.hud.setCounts(this.round.hands.map((h) => h.length), 0)
     this.deps.hud.setTurn('请还贡')
-    this.deps.hud.message(`还贡：选一张 ≤10 的牌回给「${SEAT_NAMES[to]}」，点【出牌】确认`)
+    const hint = this.hasReturnableCard()
+      ? `还贡：选一张 ≤10 的牌回给「${SEAT_NAMES[to]}」，点【出牌】确认`
+      : `还贡：手中没有 ≤10 的牌，选一张最小的回给「${SEAT_NAMES[to]}」，点【出牌】确认`
+    this.deps.hud.message(hint)
     this.refreshControls()
   }
 
@@ -278,7 +286,10 @@ export class GameSession {
     const sel = this.deps.hand.getSelected()
     if (sel.length !== 1) { this.deps.hud.message('还贡请只选一张牌'); return }
     const card = sel[0]
-    if (card.suit === 'JOKER' || straightValue(card) > 10) { this.deps.hud.message('还贡必须是 ≤10 的牌'); return }
+    if (card.suit === 'JOKER' || (this.hasReturnableCard() && straightValue(card) > 10)) {
+      this.deps.hud.message('还贡必须是 ≤10 的牌')
+      return
+    }
     this.moveCard(this.round.hands, 0, to, card)
     this.deps.table.tributeFly(0, to, card)
     this.deps.audio.deal()
@@ -474,7 +485,7 @@ export class GameSession {
     if (!this.round) return
     if (this.phase === 'return') {
       const sel = this.deps.hand.getSelected()
-      const ok = sel.length === 1 && sel[0].suit !== 'JOKER' && straightValue(sel[0]) <= 10
+      const ok = sel.length === 1 && sel[0].suit !== 'JOKER' && (!this.hasReturnableCard() || straightValue(sel[0]) <= 10)
       this.deps.hud.setControls({ canPlay: ok, canPass: false, canHint: false })
       return
     }

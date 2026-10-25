@@ -2,6 +2,8 @@ import { defineConfig, devices } from '@playwright/test'
 
 export default defineConfig({
   testDir: './tests',
+  // prod-verify 断言生产构建（无调试钩子），必须用 npm run test:prod（playwright.prod.config.ts → vite preview）
+  testIgnore: ['**/prod-verify.spec.ts'],
   timeout: 120_000,
   expect: { timeout: 10_000 },
   fullyParallel: false,

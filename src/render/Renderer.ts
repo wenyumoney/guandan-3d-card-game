@@ -21,6 +21,8 @@ export interface RenderContext {
 }
 
 const DPR_CAP: Record<Quality, number> = { high: 2, medium: 1.5, low: 1 }
+/** 极宽屏（移动端横屏）等效视觉宽高比：仅横向收窄视角，放大牌桌/手牌、减少左右空白 */
+const MOBILE_VIEW_ASPECT = 1.7
 
 /** 渲染器 + 45° 俯视相机 + 暖色宫灯打光 + ACES 色调映射 + 可选 Bloom + 屏震。 */
 export function createRenderer(container: HTMLElement): RenderContext {
@@ -37,7 +39,7 @@ export function createRenderer(container: HTMLElement): RenderContext {
   scene.fog = new THREE.Fog(0x140f0a, 16, 30)
 
   const camera = new THREE.PerspectiveCamera(46, container.clientWidth / container.clientHeight, 0.1, 100)
-  const basePos = new THREE.Vector3(0, 8.4, 8.7)
+  let basePos = new THREE.Vector3(0, 8.4, 8.7)
   camera.position.copy(basePos)
   camera.lookAt(0, 0, 0.4)
 
@@ -79,13 +81,29 @@ export function createRenderer(container: HTMLElement): RenderContext {
     composer.setSize(w, h)
     bloom.setSize(w, h)
     camera.aspect = w / h
-    // 窄屏自动提升 FOV
-    if (w / h < 1.2) {
-      camera.fov = 62
-    } else if (w / h < 1.5) {
-      camera.fov = 54
-    } else {
+    // 窄屏/矮屏自动调整 FOV
+    const aspect = w / h
+    if (aspect > 2.0 && h < 500) {
+      // 极宽矮屏（CSS 旋转后）：拉近相机 + 收紧 FOV 放大场景、减少两侧空白
       camera.fov = 46
+      basePos = new THREE.Vector3(0, 5.5, 6.0)
+      camera.position.copy(basePos)
+      camera.lookAt(0, 0, 0.4)
+      // 仅横向收窄视角（setViewOffset 水平裁剪，垂直不变）：牌桌/手牌放大、减少左右无用空间
+      camera.setViewOffset(aspect, 1, (aspect - MOBILE_VIEW_ASPECT) / 2, 0, MOBILE_VIEW_ASPECT, 1)
+    } else {
+      camera.clearViewOffset()
+      if (h < 400) {
+        camera.fov = 58
+      } else if (h < 500) {
+        camera.fov = 52
+      } else if (aspect < 1.2) {
+        camera.fov = 62
+      } else if (aspect < 1.5) {
+        camera.fov = 54
+      } else {
+        camera.fov = 46
+      }
     }
     camera.updateProjectionMatrix()
   }

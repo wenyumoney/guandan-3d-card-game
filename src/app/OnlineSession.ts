@@ -8,6 +8,7 @@ import { type ClientTransport } from '../net/ClientTransport'
 import type { ServerMessage, PlayerAction, SeatPlayer } from '../net/protocol'
 import { type TableView } from '../render/Table'
 import { type HandView } from '../render/HandView'
+import { type AvatarView } from '../render/AvatarView'
 import { type RenderContext } from '../render/Renderer'
 import { type Effects } from '../render/effects'
 import { type AudioApi } from '../audio/audio'
@@ -58,6 +59,7 @@ export interface OnlineSessionDeps {
   render: RenderContext
   effects: Effects
   audio: AudioApi
+  avatars: AvatarView
 }
 
 export class OnlineSession {
@@ -75,7 +77,9 @@ export class OnlineSession {
   private hintIdx = -1
   private hintSig = ''
   private seatNames: string[] = [...SEAT_NAMES]
+  private aiSeats = new Set<Seat>() // 联机中由 AI 控制的座位（空座/断线接管）→ 显示机器人形象
   private unsub: (() => void) | null = null
+  private connUnsub: (() => void) | null = null
 
   constructor(transport: ClientTransport, deps: OnlineSessionDeps, msg: ServerMessage & ({ type: 'game_start' } | { type: 'game_sync' })) {
     this.transport = transport
@@ -96,6 +100,14 @@ export class OnlineSession {
       const sp = msg.seatPlayers[s]
       if (sp) this.seatNames[s] = sp.name
     }
+
+    // AI 座位（seatPlayers 为 null 或空 playerId = 服务端 AI 空座/断线接管）→ 显示 3D 机器人形象，与单机模式同步
+    this.aiSeats = new Set<Seat>()
+    for (let s = 0; s < 4; s++) {
+      const sp = msg.seatPlayers[s]
+      if (!sp || !sp.playerId) this.aiSeats.add(s as Seat)
+    }
+    this.deps.avatars.showAt([...this.aiSeats])
 
     this.hand = msg.hand.map((c) => ({ id: c.id, suit: c.suit as Card['suit'], rank: c.rank as Card['rank'] }))
     this.deps.hand.setHand(this.hand, this.level, true)
@@ -131,6 +143,8 @@ export class OnlineSession {
 
     // 监听服务端消息
     this.unsub = this.transport.onMessage((m: ServerMessage) => this.handleServerMsg(m))
+    // 监听连接状态变化
+    this.connUnsub = this.transport.onConnectionChange((state) => this.deps.hud.setConnectionState(state))
   }
 
   private initFromStart(msg: ServerMessage & { type: 'game_start' }): void {
@@ -189,6 +203,7 @@ export class OnlineSession {
 
   destroy(): void {
     this.unsub?.()
+    this.connUnsub?.()
     this.transport.disconnect()
   }
 
@@ -324,7 +339,29 @@ export class OnlineSession {
       }
 
       case 'player_disconnected': {
-        this.deps.hud.message(`${msg.name} 已断线`)
+        this.aiSeats.add(msg.seat)
+        this.deps.avatars.showAt([...this.aiSeats])
+        this.deps.hud.message(`${msg.name} 已断线，AI 接管`)
+        break
+      }
+
+      case 'room_joined': {
+        // 断线重连：服务端返回可选 AI 空座 → 自动接管原座位，game_sync 回来恢复
+        const m = msg as ServerMessage & { type: 'room_joined' }
+        if (m.isMidGame && m.availableSeats?.includes(this.localSeat)) {
+          this.transport.send({ type: 'select_seat', seat: this.localSeat })
+        } else if (m.isMidGame) {
+          this.deps.hud.message('原座位已被占用，请刷新选择新座位')
+        }
+        break
+      }
+
+      case 'room_update': {
+        // 中途加入/重连/换座：seats 中 null=AI 座 → 重新同步机器人形象
+        const seats = (msg as { type: 'room_update'; seats: (string | null)[] }).seats
+        this.aiSeats = new Set<Seat>()
+        seats.forEach((pid, idx) => { if (pid === null) this.aiSeats.add(idx as Seat) })
+        this.deps.avatars.showAt([...this.aiSeats])
         break
       }
 

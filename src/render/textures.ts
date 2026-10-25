@@ -233,33 +233,14 @@ export function cardBackTexture(): THREE.CanvasTexture {
   return tex
 }
 
-/** 云锦桌布纹理（黛青底 + 描金缠枝/回纹，可平铺）。 */
+/** 素面绒面纹理（用户要求去掉桌面中间图案：无云纹/网格，纯黛青底，牌面更清爽）。 */
 export function feltTexture(): THREE.CanvasTexture {
   if (feltTex) return feltTex
   const n = 512
   const [cv, g] = ctx(n, n)
-  const bg = g.createRadialGradient(n / 2, n / 2, 40, n / 2, n / 2, n * 0.7)
-  bg.addColorStop(0, '#28455a')
-  bg.addColorStop(1, '#1a2f3f')
-  g.fillStyle = bg
+  // 纯色黛青绒面，去掉云纹/回纹点阵
+  g.fillStyle = '#1e3444'
   g.fillRect(0, 0, n, n)
-  // 描金网格缠枝点阵
-  g.strokeStyle = 'rgba(201,165,92,.18)'
-  g.lineWidth = 2
-  const cell = 64
-  for (let y = cell / 2; y < n; y += cell) {
-    for (let x = cell / 2; x < n; x += cell) {
-      ruyiCloud(g, x, y, 26, 'rgba(201,165,92,.16)')
-    }
-  }
-  // 细回纹分隔线
-  g.strokeStyle = 'rgba(201,165,92,.1)'
-  for (let x = 0; x <= n; x += cell) {
-    g.beginPath()
-    g.moveTo(x, 0)
-    g.lineTo(x, n)
-    g.stroke()
-  }
   const tex = new THREE.CanvasTexture(cv)
   tex.colorSpace = THREE.SRGBColorSpace
   tex.wrapS = THREE.RepeatWrapping
@@ -336,7 +317,7 @@ export function labelTexture(text: string, color = '#f4ecd8'): THREE.CanvasTextu
   g.textBaseline = 'middle'
   g.shadowColor = 'rgba(0,0,0,.6)'
   g.shadowBlur = 6
-  g.font = 'bold 42px "KaiTi","STKaiti","Microsoft YaHei",serif'
+  g.font = 'bold 42px "KaiTi","STKaiti","PingFang SC","HarmonyOS Sans SC","Microsoft YaHei",serif'
   g.fillText(text, 128, 38)
   const tex = new THREE.CanvasTexture(cv)
   tex.colorSpace = THREE.SRGBColorSpace

@@ -16,6 +16,7 @@
     "server": "npx tsx server/index.ts",
     "dev:server": "npx tsx scripts/dev-server.ts",
     "test:bot": "playwright test tests/bot-playtest.spec.ts",
+    "test:mobile": "playwright test tests/mobile-adapt.spec.ts",
     "test:prod": "playwright test tests/prod-verify.spec.ts --config=playwright.prod.config.ts",
     "test:all": "vitest run && playwright test"
   },

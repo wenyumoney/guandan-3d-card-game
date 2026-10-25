@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest'
 import { decideAction, decideHeuristic, type AIContext, type Difficulty } from './ai'
-import { type Combo } from '../core/combos'
+import { isBomb, type Combo } from '../core/combos'
 import { type Card } from '../core/cards'
 
 let seq = 0
@@ -62,6 +62,70 @@ describe('控场启发式（decideHeuristic 旧 hard 基准）：对手临近获
   })
   it('启发式 hard 领不可压的大王', () => {
     expect(decideHeuristic(base(), 'hard')?.combo.rank).toBe(18)
+  })
+})
+
+describe('领牌不空炸：有非炸可领时不领整炸、不拆炸（hard MC 此前会领炸/拆炸浪费）', () => {
+  it('持炸+对3+单5 领牌 → 领对3，不拆炸领单9', () => {
+    const c = ctx({
+      hand: [C('S', '9'), C('H', '9'), C('C', '9'), C('D', '9'), C('S', '3'), C('H', '3'), C('S', '5')],
+      table: null,
+    })
+    const m = act(c, 'hard')
+    expect(m).not.toBeNull()
+    expect(isBomb(m!.combo)).toBe(false)
+    // 着法不得使用炸弹 9 的任何一张（不拆炸）
+    const usesNine = m!.cards.some((x) => x.rank === '9')
+    expect(usesNine).toBe(false)
+  })
+  it('持炸+单3、对手牌多 → 领单3，不领炸', () => {
+    const c = ctx({
+      hand: [C('S', '9'), C('H', '9'), C('C', '9'), C('D', '9'), C('S', '3')],
+      table: null,
+      handCounts: [5, 12, 10, 12],
+    })
+    const m = act(c, 'hard')
+    expect(m?.combo.type).toBe('single')
+    expect(m?.combo.rank).toBe(3)
+  })
+  it('全手只剩炸弹 → 才领炸（可出）', () => {
+    const c = ctx({
+      hand: [C('S', '9'), C('H', '9'), C('C', '9'), C('D', '9')],
+      table: null,
+      handCounts: [4, 12, 10, 12],
+    })
+    const m = act(c, 'hard')
+    expect(m?.combo.type).toBe('bomb')
+  })
+})
+
+describe('跟牌不空炸：对手领大牌但牌多，无散张可压 → 应过而非炸', () => {
+  it('对手领对A、AI持炸+对K(压不过)、对手8张 → 过', () => {
+    const c = ctx({
+      hand: [C('S', '9'), C('H', '9'), C('C', '9'), C('D', '9'), C('S', 'K'), C('H', 'K')],
+      table: { type: 'pair', rank: 14, length: 2 },
+      leader: 1,
+      handCounts: [27, 8, 27, 27],
+    })
+    expect(act(c, 'hard')).toBeNull()
+  })
+  it('对手领单A、AI仅持炸、对手8张 → 过', () => {
+    const c = ctx({
+      hand: [C('S', '9'), C('H', '9'), C('C', '9'), C('D', '9')],
+      table: single(14),
+      leader: 1,
+      handCounts: [27, 8, 27, 27],
+    })
+    expect(act(c, 'hard')).toBeNull()
+  })
+  it('对手领单A、AI仅持炸、对手3张 → 该炸（正当）', () => {
+    const c = ctx({
+      hand: [C('S', '9'), C('H', '9'), C('C', '9'), C('D', '9')],
+      table: single(14),
+      leader: 1,
+      handCounts: [27, 3, 27, 27],
+    })
+    expect(act(c, 'hard')?.combo.type).toBe('bomb')
   })
 })
 

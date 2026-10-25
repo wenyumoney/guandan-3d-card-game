@@ -4,10 +4,14 @@ import type { ClientMessage, ServerMessage } from './protocol'
 
 export type MessageHandler = (msg: ServerMessage) => void
 
+export type ConnectionState = 'connected' | 'disconnected' | 'reconnecting'
+export type ConnectionStateCb = (state: ConnectionState) => void
+
 export class ClientTransport {
   private ws: WebSocket | null = null
   private url: string
   private handlers: Set<MessageHandler> = new Set()
+  private connectionCbs: Set<ConnectionStateCb> = new Set()
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null
   private reconnectDelay = 1000
   private maxReconnectDelay = 30000
@@ -45,6 +49,7 @@ export class ClientTransport {
         this._intentionalClose = false
         this.startPing()
         this.reconnectDelay = 1000
+        this.emitConnectionState('connected')
         resolve()
       }
       this.ws.onmessage = (event: MessageEvent) => {
@@ -64,13 +69,25 @@ export class ClientTransport {
       }
       this.ws.onclose = () => {
         this.stopPing()
-        if (!this._intentionalClose) this.scheduleReconnect()
+        if (!this._intentionalClose) {
+          this.emitConnectionState('reconnecting')
+          this.scheduleReconnect()
+        } else {
+          this.emitConnectionState('disconnected')
+        }
       }
       this.ws.onerror = (e) => {
         console.error('WebSocket error:', e)
         reject(new Error('WebSocket connection failed'))
       }
     })
+  }
+
+  /** 测试钩子：强制断线（不标记为主动断开，触发 onclose → 自动重连流程）。 */
+  forceDrop(): void {
+    if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
+      this.ws.close()
+    }
   }
 
   disconnect(): void {
@@ -119,6 +136,17 @@ export class ClientTransport {
     return () => { this.handlers.delete(handler) }
   }
 
+  onConnectionChange(cb: ConnectionStateCb): () => void {
+    this.connectionCbs.add(cb)
+    return () => { this.connectionCbs.delete(cb) }
+  }
+
+  private emitConnectionState(state: ConnectionState): void {
+    for (const cb of this.connectionCbs) {
+      try { cb(state) } catch (e) { console.error('connection callback error:', e) }
+    }
+  }
+
   // ── 心跳 ──
   private startPing(): void {
     this.stopPing()
@@ -139,7 +167,11 @@ export class ClientTransport {
     console.log(`transport: reconnecting in ${this.reconnectDelay}ms...`)
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null
-      this.connect().catch(() => {
+      this.connect().then(() => {
+        // 后台断线重连成功后：若曾在房间/游戏中，重新加入（与 visibility 重连一致），
+        // 服务端按阶段返回 room_joined（大厅）或 availableSeats（中局）→ 客户端接管恢复
+        if (this._roomCode) this.send({ type: 'join_room', roomCode: this._roomCode, playerName: this._playerName })
+      }).catch(() => {
         this.reconnectDelay = Math.min(this.reconnectDelay * 2, this.maxReconnectDelay)
       })
     }, this.reconnectDelay)

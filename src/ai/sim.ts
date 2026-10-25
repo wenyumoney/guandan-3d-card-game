@@ -73,6 +73,14 @@ export function pruneCandidates(ctx: AIContext): (Move | null)[] {
   let all = ctx.table
     ? generateBeating(ctx.hand, ctx.level, ctx.table)
     : generateMoves(ctx.hand, ctx.level)
+  // 领牌不空炸：有别的非炸可领时，排除整炸/拆炸着法（MC 曾领炸/拆炸浪费炸弹）。
+  // 全手依赖炸弹（clean 为空）才保留炸弹着法，否则无法领牌。
+  if (!ctx.table) {
+    const bombIds = new Set<string>()
+    for (const m of all) if (isBomb(m.combo)) for (const c of m.cards) bombIds.add(c.id)
+    const clean = all.filter((m) => !isBomb(m.combo) && !m.cards.some((c) => bombIds.has(c.id)))
+    if (clean.length > 0) all = clean
+  }
   // 跟牌候选约束：把明显亏的着法挡在候选之外（MC 噪声防线）
   if (ctx.table) {
     const partnerLeads = ctx.leader === partnerOf(ctx.seat)
@@ -80,15 +88,17 @@ export function pruneCandidates(ctx: AIContext): (Move | null)[] {
       if (ctx.table.rank >= 14) return [null] // 队友的牌已够大（≥A）→ 让队友走
       all = all.filter((m) => !isBomb(m.combo) && m.combo.rank < 14) // 只许便宜顶，不动大牌/炸弹
     } else {
-      // 对手领牌：炸弹仅在值得时入候选
+      // 对手领牌：炸弹仅在真实威胁时入候选（与启发式 decideHeuristic 的炸判断一致，防 MC 空炸）
       const leaderCount = ctx.leader !== null ? ctx.handCounts[ctx.leader] : 99
       const partnerCount = ctx.handCounts[partnerOf(ctx.seat)]
-      // 任何情况下都允许炸：对手马上赢 / 对炸 / 队友岌岌可危
-      const alwaysBomb = leaderCount <= 1 || isBomb(ctx.table) ||
-        (partnerCount <= 2 && partnerCount > 0 && ctx.table && ctx.table.rank >= 14)
-      // 无非要命时才可炸（无散张可压为前提）
+      const tableRank = ctx.table ? ctx.table.rank : 0
+      const tableIsBomb = isBomb(ctx.table)
       const nonBombsExist = all.some((m) => !isBomb(m.combo))
-      const bombOk = alwaysBomb || (!nonBombsExist && (ctx.table.rank >= 14 || leaderCount <= 3 || (partnerCount <= 4 && partnerCount > 0)))
+      const bombOk =
+        leaderCount <= 1 || // 对手马上赢
+        (tableIsBomb && leaderCount <= 6) || // 对手炸且牌不多 → 反炸
+        (partnerCount <= 2 && partnerCount > 0 && tableRank >= 14) || // 保队友（即便有非炸可压）
+        (!nonBombsExist && tableRank >= 14 && (leaderCount <= 3 || (partnerCount <= 4 && partnerCount > 0))) // 无散张可压 + 大牌 + 对手近/队友少
       if (!bombOk) all = all.filter((m) => !isBomb(m.combo))
     }
   }

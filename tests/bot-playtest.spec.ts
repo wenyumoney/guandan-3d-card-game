@@ -66,8 +66,8 @@ async function diag(page: import('@playwright/test').Page) {
   })
 }
 
-/** 等 AI 回合完毕（current 变为 0 或 over） */
-async function waitForHumanTurn(page: import('@playwright/test').Page, timeoutMs = 15_000) {
+/** 等 AI 回合完毕（current 变为 0 或 over）。25s：SwiftShader 软渲染 + 3 个动画 AI 形象下留足余量 */
+async function waitForHumanTurn(page: import('@playwright/test').Page, timeoutMs = 25_000) {
   await page.waitForFunction(
     () => {
       const g = (window as any).__THREE_GAME_DIAGNOSTICS__
@@ -148,6 +148,16 @@ test('canvas 非空 + 帧推进', async ({ page }) => {
   expect(d.fps).toBeGreaterThan(0)
   // headless 下 FPS 可能很低（SwiftShader），只验证非零
   expect(d.renderer.calls).toBeGreaterThan(0)
+  // AI 3D 形象已随人机对局加载并显示（端到端验证 GLB 拉取成功）
+  await page.waitForFunction(
+    () => {
+      const g = (window as any).__THREE_GAME_DIAGNOSTICS__
+      return g?.().avatars?.loaded === true
+    },
+    undefined,
+    { timeout: 10_000 },
+  )
+  expect((await diag(page))?.avatars.visible).toBe(true)
   expect(errors.filter((e) => !e.includes('favicon'))).toEqual([])
 })
 
@@ -157,10 +167,10 @@ test('难度切换 + 静音/画质开关有效', async ({ page }) => {
 
   await waitReady(page)
 
-  // 难度按钮存在且可点击
-  const easyBtn = page.locator('button[data-d="easy"]')
-  const normalBtn = page.locator('button[data-d="normal"]')
-  const hardBtn = page.locator('button[data-d="hard"]')
+  // 难度按钮存在且可点击（限定顶栏：设置面板内也有同款副本，避免多元素匹配）
+  const easyBtn = page.locator('.topbar button[data-d="easy"]')
+  const normalBtn = page.locator('.topbar button[data-d="normal"]')
+  const hardBtn = page.locator('.topbar button[data-d="hard"]')
   await expect(easyBtn).toBeVisible()
   await expect(hardBtn).toBeVisible()
 
@@ -194,9 +204,9 @@ test('难度切换 + 静音/画质开关有效', async ({ page }) => {
   d = await diag(page)
   expect(d.muted).toBe(false)
 
-  // 画质切换
-  const qLow = page.locator('button[data-q="low"]')
-  const qHigh = page.locator('button[data-q="high"]')
+  // 画质切换（限定顶栏）
+  const qLow = page.locator('.topbar button[data-q="low"]')
+  const qHigh = page.locator('.topbar button[data-q="high"]')
   await expect(qLow).toBeVisible()
   await qLow.click()
   await page.waitForTimeout(300)

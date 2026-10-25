@@ -22,12 +22,16 @@ export interface HandView {
   /** 切换排序模式（点数→同花顺 循环）。 */
   cycleSortMode(): string
   onSelectionChange(cb: (sel: Card[]) => void): void
+  /** 手牌组（调试/测量用）。 */
+  getGroup(): THREE.Group
+  /** 发牌动画是否进行中（测量/测试需等它结束）。 */
+  isDealing(): boolean
   dispose(): void
 }
 
 const BASE_Y = 0.98
 const BASE_Z = 4.7
-const TILT_X = -0.52
+const TILT_X = -0.35 // 30°→20°：减少牌面透视收缩，单张牌显得更高更大（实测手牌高度 23.4%→~25%vh）
 // 列式布局：列内沿牌面向上叠（角标可见），上牌更远离相机
 const COL_STEP = 0.3 // 列内间距（≈33% CARD_H）
 const COL_SPAN_MAX = 0.85 // 列内总展开上限：压缩高列，避免挡住相机→出牌位的视线
@@ -35,6 +39,18 @@ const UP_Y = Math.cos(TILT_X) // ≈ 0.868：牌面局部“上”的世界 y �
 const UP_Z = Math.sin(TILT_X) // ≈ -0.497：越往上越远离相机
 const COL_EPS = 0.006 // 每行额外 -z，防同列共面闪烁
 const COL_Z = 0.01 // 每列 +z，右列在前
+
+/** 移动端 CSS-rotated 横屏：手牌上移一个牌的高度 */
+function isMobileRotated(): boolean {
+  return window.innerWidth <= 768 && window.innerHeight > window.innerWidth
+}
+
+/** 移动端手牌放大系数（真机反馈迭代：1.15→1.08→1.25→1.75；配合减小牌面倾斜释放的空隙提到 2.0） */
+const MOBILE_HAND_SCALE = 2.0
+/** 手机横屏（真横屏或 CSS 旋转态）→ 手牌放大；桌面高屏不命中 */
+function isMobileHand(): boolean {
+  return isMobileRotated() || (window.innerWidth > window.innerHeight && window.innerHeight <= 520)
+}
 
 type SortMode = 'rank' | 'sflush'
 const SORT_MODES: SortMode[] = ['rank', 'sflush']
@@ -92,7 +108,12 @@ export function createHandView(scene: THREE.Scene, camera: THREE.Camera, dom: HT
   }
 
   function layout(): void {
-    const colPitch = Math.min(CARD_W * 0.72, 7.6 / Math.max(nCols, 1))
+    const k = isMobileHand() ? MOBILE_HAND_SCALE : 1
+    // 移动端最大展开（屏幕测量：手牌处可见宽 ~11.7 世界单位，10.4 展开 ≈83% 屏宽且不越界）
+    const maxSpread = isMobileHand() ? 10.4 : 7.6
+    const colPitch = Math.min(CARD_W * 0.72 * k, maxSpread / Math.max(nCols, 1))
+    // （移除 CSS-rotated 上移：手牌在出牌区与按钮之间的缝隙(92px)放不下 160px 高，上移会压进出牌区；
+    //   改为与真横屏一致置于底部，底部部分藏在按钮后属正常视差）
     // 清除旧边框，重新分配
     for (const b of borders) group.remove(b)
     borders.length = 0
@@ -110,7 +131,7 @@ export function createHandView(scene: THREE.Scene, camera: THREE.Camera, dom: HT
       m.position.z = BASE_Z + col * COL_Z + row * (step * UP_Z - COL_EPS)
         + (sel ? 0.45 : 0) + (hov ? 0.35 : 0)
       m.rotation.set(TILT_X, 0, 0)
-      m.scale.setScalar(hov ? 1.12 : sel ? 1.08 : 1)
+      m.scale.setScalar((hov ? 1.12 : sel ? 1.08 : 1) * k)
       // 锁定牌用 locked 色
       const tint: 'normal' | 'dim' | 'select' | 'locked' =
         dim ? 'dim' : (sel && locked) ? 'locked' : sel ? 'select' : 'normal'
@@ -121,6 +142,7 @@ export function createHandView(scene: THREE.Scene, camera: THREE.Camera, dom: HT
         border.position.copy(m.position)
         border.position.z -= 0.004 // 紧贴牌面后方
         border.rotation.copy(m.rotation)
+        border.scale.setScalar(k) // 随手牌缩放，描边仍贴合牌面
         group.add(border)
         borders.push(border)
       }
@@ -129,8 +151,14 @@ export function createHandView(scene: THREE.Scene, camera: THREE.Camera, dom: HT
 
   function pick(ev: MouseEvent): THREE.Mesh | null {
     const rect = dom.getBoundingClientRect()
-    ndc.x = ((ev.clientX - rect.left) / rect.width) * 2 - 1
-    ndc.y = -((ev.clientY - rect.top) / rect.height) * 2 + 1
+    // CSS rotate(90deg) 修正：视觉 rect 与 canvas 内部尺寸交换了轴
+    if (rect.width < rect.height && (dom as HTMLCanvasElement).width > (dom as HTMLCanvasElement).height) {
+      ndc.x = ((ev.clientY - rect.top) / rect.height) * 2 - 1
+      ndc.y = ((ev.clientX - rect.left) / rect.width) * 2 - 1
+    } else {
+      ndc.x = ((ev.clientX - rect.left) / rect.width) * 2 - 1
+      ndc.y = -((ev.clientY - rect.top) / rect.height) * 2 + 1
+    }
     raycaster.setFromCamera(ndc, camera)
     const hits = raycaster.intersectObjects(meshes, false)
     // 取最近命中 = 渲染上最前面的牌（列内下牌/悬停/选中牌均更靠近相机）
@@ -226,7 +254,7 @@ export function createHandView(scene: THREE.Scene, camera: THREE.Camera, dom: HT
         layout()
         selCb(getSelected())
       }
-    }, 600)
+    }, 500)
 
     // 锁定时：点击已选牌 → 不解锁（故意），点击非已选牌 → 解锁并切换选择
     if (locked) {
@@ -261,6 +289,11 @@ export function createHandView(scene: THREE.Scene, camera: THREE.Camera, dom: HT
     lastPainted = null
   }
 
+  /** 切后台（来电/系统手势/切应用）时清掉拖拽态，避免回前台后 pointermove 误涂选。 */
+  function onVisibilityChange(): void {
+    if (document.hidden) onUp()
+  }
+
   const getSelected = (): Card[] => meshes.map(cardOf).filter((c) => selected.has(c.id))
 
   /** 双击一张可选牌 → 选中同点数（可选）牌；双击已选牌 → 锁定/解锁。 */
@@ -290,7 +323,11 @@ export function createHandView(scene: THREE.Scene, camera: THREE.Camera, dom: HT
   dom.addEventListener('pointermove', onMove)
   dom.addEventListener('pointerdown', onDown)
   dom.addEventListener('dblclick', onDblClick)
+  dom.addEventListener('lostpointercapture', onUp)
   window.addEventListener('pointerup', onUp)
+  window.addEventListener('pointercancel', onUp)
+  window.addEventListener('blur', onUp)
+  document.addEventListener('visibilitychange', onVisibilityChange)
 
   // ── 分列 ──
   /** 按牌力分组成列：同点数一列（级牌/王各自成列），列间升序，列内按花色再 id。 */
@@ -426,11 +463,17 @@ export function createHandView(scene: THREE.Scene, camera: THREE.Camera, dom: HT
     onSelectionChange(cb) {
       selCb = cb
     },
+    getGroup: () => group,
+    isDealing: () => dealing,
     dispose() {
       dom.removeEventListener('pointermove', onMove)
       dom.removeEventListener('pointerdown', onDown)
       dom.removeEventListener('dblclick', onDblClick)
+      dom.removeEventListener('lostpointercapture', onUp)
       window.removeEventListener('pointerup', onUp)
+      window.removeEventListener('pointercancel', onUp)
+      window.removeEventListener('blur', onUp)
+      document.removeEventListener('visibilitychange', onVisibilityChange)
       clearMeshes()
       scene.remove(group)
     },

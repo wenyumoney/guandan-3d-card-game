@@ -18,13 +18,6 @@ function roomCodeGen(): string {
   return String(Math.floor(1000 + Math.random() * 9000))
 }
 
-/** 找到下一个有牌在手的活跃座位。 */
-function findNextActive(round: RoundState, from: Seat): Seat {
-  let s = ((from + 1) % 4) as Seat
-  while (round.hands[s].length === 0) s = ((s + 1) % 4) as Seat
-  return s
-}
-
 /** 在手牌之间移动一张牌。 */
 function moveCard(hands: Card[][], from: Seat, to: Seat, card: Card): void {
   const idx = hands[from].findIndex((c) => c.id === card.id)
@@ -33,11 +26,11 @@ function moveCard(hands: Card[][], from: Seat, to: Seat, card: Card): void {
   hands[to].push(c)
 }
 
-/** 进贡牌最大者先出。 */
-function biggestPayer(transfers: Array<{ from: Seat; to: Seat; card: Card }>): Seat {
+/** 进贡牌最大者先出（须按本局级牌水平比较——级牌仅次于王）。 */
+export function biggestPayer(transfers: Array<{ from: Seat; to: Seat; card: Card }>, level: NormalRank): Seat {
   let best = transfers[0]
   for (const t of transfers) {
-    if (singlePower(t.card, '2' as NormalRank) > singlePower(best.card, '2' as NormalRank)) best = t
+    if (singlePower(t.card, level) > singlePower(best.card, level)) best = t
   }
   return best.from
 }
@@ -51,7 +44,7 @@ interface PlayerConn {
 }
 
 // ── 游戏协调器（每个房间一局一个） ──
-class GameCoordinator {
+export class GameCoordinator {
   round: RoundState
   match: MatchState
   seed: number
@@ -221,7 +214,10 @@ export class RoomManager {
     }
   }
 
-  selectSeat(code: string, playerId: string, seat: Seat): { ok: boolean; error?: string; syncData?: Record<string, unknown> } {
+  selectSeat(code: string, playerId: string, seat: number): { ok: boolean; error?: string; syncData?: Record<string, unknown> } {
+    // 防守性校验：seat 必须为 0-3
+    if (seat < 0 || seat > 3) return { ok: false, error: '无效座位' }
+    const seatVal = seat as Seat
     const room = this.rooms.get(code)
     if (!room) return { ok: false, error: '房间不存在' }
     const p = room.players.get(playerId)
@@ -229,11 +225,11 @@ export class RoomManager {
 
     // lobby 阶段不允许选已占座位
     if (room.phase === 'lobby') {
-      if (room.seats[seat] !== null) return { ok: false, error: '该座位已被占用' }
+      if (room.seats[seatVal] !== null) return { ok: false, error: '该座位已被占用' }
       if (p.seat !== null) room.seats[p.seat] = null
-      p.seat = seat
-      room.seats[seat] = playerId
-      console.log(`[房间] ${code} ${p.name} → 座${seat}`)
+      p.seat = seatVal
+      room.seats[seatVal] = playerId
+      console.log(`[房间] ${code} ${p.name} → 座${seatVal}`)
       return { ok: true }
     }
 
@@ -242,13 +238,13 @@ export class RoomManager {
       const coord = room.coordinator
       if (!coord) return { ok: false, error: '游戏状态异常' }
       if (p.seat !== null) return { ok: false, error: '你已有座位' }
-      if (coord.seatPlayers[seat] !== null) return { ok: false, error: '该座位已被真人占据' }
+      if (coord.seatPlayers[seatVal] !== null) return { ok: false, error: '该座位已被真人占据' }
 
       // 接管此 AI 座位
-      room.seats[seat] = playerId
-      coord.seatPlayers[seat] = playerId
-      p.seat = seat
-      console.log(`[房间] ${code} ${p.name} 重连接管 → 座${seat}`)
+      room.seats[seatVal] = playerId
+      coord.seatPlayers[seatVal] = playerId
+      p.seat = seatVal
+      console.log(`[房间] ${code} ${p.name} 重连接管 → 座${seatVal}`)
 
       // 返回游戏同步数据
       const syncData = this.getGameSyncData(code, playerId)
@@ -342,10 +338,9 @@ export class RoomManager {
     // 广播给所有客户端
     const broadcast: Array<Record<string, unknown>> = [{ type: 'action_broadcast', action }]
 
-    // 推进回合
+    // 推进回合：核心 play/pass 已正确设置 round.current（含接风顺给队友/收牌方领出）。
+    // ⚠️ 勿用 findNextActive 覆盖——那会丢掉 pass 收牌后的接风结果（走完牌不顺给队友）。
     const round = coord.round
-    const next = findNextActive(round, p.seat)
-    round.current = next
 
     // 检查是否本轮结束
     if (round.over) {
@@ -406,9 +401,7 @@ export class RoomManager {
         }
       }
 
-      // 推进到下一个活跃座位
-      const next = findNextActive(round, seat)
-      round.current = next
+      // 推进回合：核心 play/pass 已正确设置 round.current（含接风），勿覆盖
 
       if (round.over) {
         const finished = round.finished
@@ -489,7 +482,7 @@ export class RoomManager {
       }
     }
 
-    const firstSeat = trib && !trib.kang ? biggestPayer(trib.transfers) : (lastFinished?.[0] ?? 0)
+    const firstSeat = trib && !trib.kang ? biggestPayer(trib.transfers, coord.level) : (lastFinished?.[0] ?? 0)
 
     // 创建新协调器
     const newLevel = coord.match.levels[coord.match.banker]
