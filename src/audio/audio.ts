@@ -98,7 +98,7 @@ export function createAudio(onMusicError?: () => void, onMusicState?: (s: MusicS
         output.connect(limiter)
         limiter.connect(audio.destination)
       } else output.connect(audio.destination)
-      sounds = new Foley(audio, output)
+      sounds = new Foley(audio, output, wechat ? 'low' : 'high')
       rain = new Rain(audio, output)
       master = output
       ctx = audio

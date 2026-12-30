@@ -26,7 +26,7 @@ export class WechatMusic {
   }
 
   private get url() {
-    return import.meta.env.BASE_URL + 'audio/' + tracks[this.track].file
+    return import.meta.env.BASE_URL + 'audio/' + tracks[this.track].mobile
   }
 
   mix(track: MusicTrack, volume: number) {
@@ -141,11 +141,17 @@ export class WechatMusic {
       const attempt = ++this.attempt
       this.status('starting')
       // 部分内核 play() 一直不返回，或 paused 已经为 false 而播放时钟完全不动。
+      let waitingSince = performance.now()
       const check = (at: number) => {
         clearTimeout(this.probe)
         this.probe = setTimeout(() => {
           if (attempt !== this.attempt || !this.volume || document.hidden) return
-          if (media.paused || media.currentTime === at) this.fallback()
+          // 网络仍在接收首段时不要打断慢请求，再从头下载同一曲目。
+          const now = performance.now()
+          if (media.currentTime !== at) waitingSince = now
+          const buffering = !media.paused && media.networkState === media.NETWORK_LOADING &&
+            media.readyState < media.HAVE_FUTURE_DATA && now - waitingSince < 30_000
+          if (!buffering && (media.paused || media.currentTime === at)) this.fallback()
           else check(media.currentTime)
         }, 6500)
       }
@@ -163,16 +169,22 @@ export class WechatMusic {
     }
     if (this.request) return
     const request = this.request = new AbortController()
-    const timer = setTimeout(() => request.abort(), 20_000)
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const progress = () => {
+      clearTimeout(timer)
+      timer = setTimeout(() => request.abort(), 30_000)
+    }
     this.status('starting')
     try {
       if (!this.buffer) {
-        const response = await fetch(this.url, { signal: request.signal })
+        progress()
+        const response = await fetch(this.url, { signal: request.signal, priority: 'high' })
         if (!response.ok) throw Error('配乐读取失败')
-        const bytes = await response.arrayBuffer()
+        const bytes = await musicBytes(response, progress)
         if (request !== this.request) return
         // 24 kHz 立体声的最长曲目约 23 MiB。只留当前一首，避免占用双倍解码内存。
         const decoder = typeof OfflineAudioContext === 'function' ? new OfflineAudioContext(2, 1, 24000) : ctx
+        progress()
         const buffer = await decoder.decodeAudioData(bytes)
         if (request !== this.request) return
         if (request.signal.aborted || !buffer.duration) throw Error('配乐解码失败')
@@ -198,4 +210,27 @@ export class WechatMusic {
       if (request === this.request) this.request = undefined
     }
   }
+}
+
+// 只对持续无进展的请求超时。兼容没有流式响应体的旧版微信。
+async function musicBytes(response: Response, progress: () => void): Promise<ArrayBuffer> {
+  progress()
+  const size = Number(response.headers.get('content-length'))
+  if (!Number.isSafeInteger(size) || size <= 0 || size > 2_000_000 || !response.body?.getReader ||
+      response.headers.get('content-encoding')) return response.arrayBuffer()
+  const reader = response.body.getReader()
+  const data = new Uint8Array(size)
+  let offset = 0
+  try {
+    while (true) {
+      const {value, done} = await reader.read()
+      if (done) break
+      if (!value.length) continue
+      data.set(value, offset)
+      offset += value.length
+      progress()
+    }
+  } finally { reader.releaseLock() }
+  if (offset !== size) throw Error('配乐传输中断')
+  return data.buffer
 }

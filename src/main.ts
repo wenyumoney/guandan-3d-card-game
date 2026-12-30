@@ -165,8 +165,9 @@ function startGame(app: HTMLElement, render: RenderContext) {
   const unlock = (event?: Event): void => {
     if (event?.target instanceof Element && event.target.closest('#front-controls, #btn-mute, #btn-retry-music')) return
     if (event instanceof KeyboardEvent && ['Tab','Shift','Control','Alt','Meta'].includes(event.key)) return
-    audio.unlock()
+    // 微信先发起曲目播放，避免较大的牌声音效库挡在首段音乐之前。
     audio.startBgm()
+    audio.unlock()
   }
   // 移动端拖动选牌后可能没有 click，仍需在用户手势内激活音频。
   window.addEventListener('touchend', unlock, { capture: true, passive: true })
@@ -190,7 +191,7 @@ function startGame(app: HTMLElement, render: RenderContext) {
     updateMusic = s => {
       state = s
       const label = audio.isMuted() || !total.valueAsNumber ? '开启声音' : '播放音乐'
-      front.textContent = s === 'off' ? label : s === 'retry' ? '重试音乐' : '暂停音乐'
+      front.textContent = s === 'off' ? label : s === 'retry' ? '重试音乐' : s === 'starting' ? '载入音乐…' : '暂停音乐'
       front.setAttribute('aria-pressed', String(s === 'playing' || s === 'backup'))
       retry.textContent = s === 'off' ? label : s === 'retry' ? '重试音乐'
         : s === 'backup' ? '切回默认' : '备用播放'

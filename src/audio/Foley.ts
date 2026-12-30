@@ -39,7 +39,7 @@ export class Foley {
   private bus: GainNode
   private clockStarted: boolean
 
-  constructor(private ctx: AudioContext, master: GainNode) {
+  constructor(private ctx: AudioContext, master: GainNode, private readonly loadPriority: 'low' | 'high' = 'high') {
     this.clockStarted = ctx.state === 'running'
     // 来电、设备切换等可以在前台冻结音频时钟，页面本身仍会收到牌局消息。
     ctx.addEventListener('statechange', () => {
@@ -150,7 +150,7 @@ export class Foley {
       (response, progress) => preview.read(response, () => {
         progress()
         if (this.preview || preview.has('fan')) publish()
-      }), { priority: 'high' })
+      }), { priority: this.loadPriority })
       .then(bytes => {
         clearTimeout(timer)
         this.preview = undefined

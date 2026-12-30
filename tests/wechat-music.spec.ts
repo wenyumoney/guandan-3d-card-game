@@ -43,7 +43,7 @@ test('微信混音器无法启动时，配乐可静音、换曲并在后台暂�
   await playing(page)
   await page.locator('#btn-settings').tap()
   await page.locator('[data-track=night]').tap()
-  await expect(music).toHaveJSProperty('currentSrc', new URL('/audio/night-table.mp3', page.url()).href)
+  await expect(music).toHaveJSProperty('currentSrc', new URL('/audio/night-table-mobile.mp3', page.url()).href)
   await playing(page)
   await page.locator('#set-music').fill('0')
   await expect(music).toHaveJSProperty('paused', true)
@@ -224,7 +224,7 @@ test('微信备用曲目载入期间静音，迟到的响应不会在后台或�
   let release!: () => void
   const held = new Promise<void>(resolve => { release = resolve })
   let buffered = false
-  await page.route('**/audio/misty-bridge.mp3', async route => {
+  await page.route('**/audio/misty-bridge-mobile.mp3', async route => {
     if (route.request().resourceType() === 'fetch') {
       buffered = true
       await held
@@ -249,6 +249,22 @@ test('微信备用曲目载入期间静音，迟到的响应不会在后台或�
     await expect(retry).toHaveAttribute('data-state','backup')
     await retry.tap()
     await playing(page)
-    await expect(player(page)).toHaveAttribute('src','/audio/night-table.mp3')
+    await expect(player(page)).toHaveAttribute('src','/audio/night-table-mobile.mp3')
   } finally { release() }
+})
+
+test('微信首包慢于 6.5 秒时保留原媒体请求，不抢先中断改下整首', async ({page}) => {
+  let media = 0, alternate = 0
+  await page.route('**/audio/misty-bridge-mobile.mp3', async route => {
+    if (route.request().resourceType() === 'media') {
+      if (++media === 1) await new Promise(resolve => setTimeout(resolve, 7200))
+    } else alternate++
+    await route.continue().catch(() => {})
+  })
+  await page.goto('/')
+  await page.locator('#front-music').tap()
+  await expect(page.locator('#front-music')).toHaveText('载入音乐…')
+  await playing(page)
+  expect(media).toBeGreaterThan(0)
+  expect(alternate).toBe(0)
 })

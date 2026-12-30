@@ -99,5 +99,5 @@ const lighting = await asset('art/teahouse-light.bin')
 assert.equal(gunzipSync(lighting).length,384*512*4*2)
 const bank = await checkBank()
 await Promise.all(['art/pavilion.webp','art/teahouse.webp','audio/rain.mp3',
-  ...Object.values(tracks).map(t => 'audio/'+t.file)].map(asset))
+  ...Object.values(tracks).flatMap(t => ['audio/'+t.file, 'audio/'+t.mobile])].map(asset))
 console.log(JSON.stringify({regular,fine,bank,compression,environmentBytes:lighting.length}))
