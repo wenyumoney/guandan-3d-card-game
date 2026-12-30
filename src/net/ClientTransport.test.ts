@@ -21,7 +21,7 @@ class Socket {
 
 const sockets: Socket[] = []
 const roomCode = '2431', playerId = 'p', resumeToken = 'saved-in-tab'
-const join = { type: 'join_room', roomCode, playerName: '竹', resumeToken, resumable: true }
+const join: ClientMessage = { type: 'join_room', roomCode, playerName: '竹', resumeToken, resumable: true }
 const sync: Extract<ServerMessage, {type:'game_sync'}> = {
   type: 'game_sync', roomCode, playerId, currentTurn: 2, localSeat: 1,
   level: '2', banker: 0, matchLevels: ['2','2'], table: null, finished: [], trickPlays: [],
@@ -139,4 +139,35 @@ it('前台长时间收不到心跳且 close 事件迟到，仍能自动恢复原
   sockets[1].finish()
   expect(state).toHaveBeenLastCalledWith('connected')
   expect(transport.connected).toBe(true)
+})
+
+it('全新页面只在明确回座时发送设备凭证，临时失败保留，到期则只清理本席', async () => {
+  const device = new Map<string,string>()
+  vi.stubGlobal('localStorage', {
+    getItem: (k: string) => device.get(k) ?? null,
+    setItem: (k: string, v: string) => device.set(k, v),
+    removeItem: (k: string) => device.delete(k),
+  })
+  sockets[1].open()
+  sockets[1].receive(sync)
+  sockets[1].finish(4001)
+  vi.stubGlobal('sessionStorage', undefined)
+  expect(recentTable()?.code).toBe(roomCode)
+  const fresh = new ClientTransport('ws://localhost')
+  const opening = fresh.connect()
+  const socket = sockets[2]
+  socket.open()
+  await opening
+  fresh.send({type:'join_room', roomCode, playerName:'竹'})
+  expect(socket.sent[0]).not.toHaveProperty('resumeToken')
+  socket.receive({type:'error',message:'房间已满'})
+  fresh.send(join)
+  expect(socket.sent[1]).toEqual(join)
+  socket.receive({type:'error',message:'服务器正在恢复，请稍后重试'})
+  expect(recentTable()?.code).toBe(roomCode)
+  fresh.send(join)
+  socket.receive({type:'error',message:'座位保留已到期，请重新加入房间'})
+  expect(recentTable()).toBeUndefined()
+  expect(device.size).toBe(0)
+  fresh.disconnect()
 })

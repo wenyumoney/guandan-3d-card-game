@@ -1,6 +1,7 @@
 // 联机大厅 UI：创建/加入房间、选座、等待开局。
 
 import { ClientTransport } from '../net/ClientTransport'
+import { savedSeat } from '../net/SeatStorage'
 import type { PlayerInfo, ServerMessage } from '../net/protocol'
 import type { Seat } from '../core/deal'
 
@@ -10,7 +11,8 @@ const SEAT_DESC = ['与北座搭档', '与西座搭档', '与南座搭档', '与
 export interface LobbyOpts {
   serverUrl: string
   playerName?: string  // 预填昵称
-  autoJoinRoom?: string  // URL 参数 ?room=XXXX，自动加入
+  autoJoinRoom?: string
+  resumeToken?: string  // 仅来自玩家确认的回座入口
   onStart: (transport: ClientTransport, localSeat: Seat, msg: ServerMessage & { type: 'game_start' }) => void
   onJoinGame: (transport: ClientTransport, msg: ServerMessage & { type: 'game_sync' }) => void
   onBack: () => void
@@ -137,7 +139,7 @@ export function createLobby(root: HTMLElement, opts: LobbyOpts): void {
     setStatus(reason)
   }
 
-  async function requestRoom(code?: string): Promise<void> {
+  async function requestRoom(code?: string, resumeToken?: string): Promise<void> {
     if (waiting !== undefined || roomCode) return
     if (code !== undefined && !/^\d{4}$/.test(code)) { setStatus('请输入 4 位数字房间码'); return }
     const playerName = $nameInput.value.trim() || '玩家'
@@ -151,8 +153,15 @@ export function createLobby(root: HTMLElement, opts: LobbyOpts): void {
       if (waiting !== timer) return
       transport.setPlayerName(playerName)
       transport.enableVisibilityReconnect()
-      setStatus(code ? '正在加入房间…' : '正在创建房间…')
-      transport.send(code ? { type: 'join_room', roomCode: code, playerName } : { type: 'create_room', playerName })
+      if (resumeToken) {
+        const seat = savedSeat()
+        if (seat?.code !== code || seat?.token !== resumeToken) {
+          cancelRequest('回座信息已失效或变更，请返回首页重试')
+          return
+        }
+      }
+      setStatus(resumeToken ? '正在恢复原座位与手牌…' : code ? '正在加入房间…' : '正在创建房间…')
+      transport.send(code ? { type: 'join_room', roomCode: code, playerName, resumeToken } : { type: 'create_room', playerName })
     } catch {
       if (waiting === timer) cancelRequest('无法连接服务器，请重试')
     }
@@ -236,7 +245,11 @@ export function createLobby(root: HTMLElement, opts: LobbyOpts): void {
 
   // ── 按钮事件 ──
   $btnCreate.addEventListener('click', () => void requestRoom())
-  $btnJoin.addEventListener('click', () => void requestRoom($joinCode.value.trim()))
+  $btnJoin.addEventListener('click', () => {
+    const code = $joinCode.value.trim()
+    const seat = savedSeat()
+    void requestRoom(code, seat?.code === code ? seat.token : undefined)
+  })
   function leaveLobby(): void {
     finishRequest()
     unsub()
@@ -337,5 +350,5 @@ export function createLobby(root: HTMLElement, opts: LobbyOpts): void {
   }
 
   // ── 自动加入（URL 参数 ?room=XXXX）──
-  if (opts.autoJoinRoom) void requestRoom(opts.autoJoinRoom)
+  if (opts.autoJoinRoom) void requestRoom(opts.autoJoinRoom, opts.resumeToken)
 }

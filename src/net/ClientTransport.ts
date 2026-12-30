@@ -111,10 +111,9 @@ export class ClientTransport {
       this._playerId = msg.playerId
       this._roomCode = msg.roomCode
       this.pendingRoom = undefined
-      if (msg.type !== 'game_sync') {
-        this.token = msg.resumeToken
-        storeSeatToken(msg.roomCode, this.token)
-      }
+      if (msg.type !== 'game_sync') this.token = msg.resumeToken
+      // 直接收到 game_sync 时服务端不会回传凭证。验证成功后绑定到新页面。
+      if (this.token) storeSeatToken(msg.roomCode, this.token)
       if (this.restoring && !(this.inGame && msg.type === 'room_joined')) {
         this.cancelRestore()
         this.restoring = false
@@ -130,7 +129,7 @@ export class ClientTransport {
         this.retrySeat(this.ws)
         return
       }
-      if (this.pendingRoom && expired) storeSeatToken(this.pendingRoom, undefined)
+      if (this.pendingRoom && expired) storeSeatToken(this.pendingRoom, undefined, this.token)
       this.pendingRoom = undefined
       this.token = undefined
       // 加房成功但抢座失败时也要通知旧服离房，避免未就座的连接长期占用名额。
@@ -152,7 +151,7 @@ export class ClientTransport {
     // 只有原页凭证恢复尚未确认时，关闭尝试但保留旧座位，避免误退正在恢复的牌局。
     const cancelNew = this.creating || (this.pendingRoom !== undefined && !this.token)
     if (this.ws?.readyState === WebSocket.OPEN && (this._roomCode || cancelNew)) this.send({ type: 'leave_room' })
-    else if (this._roomCode) storeSeatToken(this._roomCode, undefined)
+    else if (this._roomCode) storeSeatToken(this._roomCode, undefined, this.token)
     this.creating = false
     this.pendingRoom = undefined
     this.inGame = false
@@ -171,13 +170,13 @@ export class ClientTransport {
   }
 
   private rememberSeat(): void {
-    if (this.inGame && this._roomCode && this.token && this.connected) rememberTable(this._roomCode)
+    if (this.inGame && this._roomCode && this.token && this.connected) rememberTable(this._roomCode, Date.now(), this.token)
   }
 
   enableVisibilityReconnect(): void {
     if (this.intentionalClose || this.visibilityUnsub) return
     const restore = (): void => {
-      if (document.visibilityState !== 'visible') { this.cancelProbe(); return }
+      if (document.visibilityState !== 'visible') { this.rememberSeat(); this.cancelProbe(); return }
       if (!this._roomCode || this.intentionalClose) return
       const socket = this.ws
       if (socket?.readyState !== WebSocket.OPEN) {
@@ -208,7 +207,7 @@ export class ClientTransport {
     if (this.ws?.readyState !== WebSocket.OPEN) return
     if (msg.type === 'join_room') {
       this.pendingRoom = msg.roomCode
-      if (this._roomCode !== msg.roomCode) this.token = readSeatToken(msg.roomCode)
+      if (this._roomCode !== msg.roomCode) this.token = msg.resumeToken ?? readSeatToken(msg.roomCode)
       msg = { ...msg, resumable: true, resumeToken: this.token }
     } else if (msg.type === 'create_room') {
       this.creating = true
@@ -218,7 +217,7 @@ export class ClientTransport {
       this.inGame = false
       this.creating = false
       this.pendingRoom = undefined
-      if (this._roomCode) storeSeatToken(this._roomCode, undefined)
+      if (this._roomCode) storeSeatToken(this._roomCode, undefined, this.token)
       this._roomCode = null
       this.token = undefined
     }

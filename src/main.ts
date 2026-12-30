@@ -12,6 +12,7 @@ import { canvasPoint } from './render/pointer'
 import { createHud } from './ui/Hud'
 import { soundIcon, rainIcon } from './ui/icons'
 import { createMenu } from './ui/Menu'
+import { readSeatToken, recentTable } from './net/SeatStorage'
 import { showTableShortcut } from './ui/TableShortcut'
 import { openGallery } from './ui/GuardianGallery'
 import { createLobby } from './ui/Lobby'
@@ -179,7 +180,7 @@ function startGame(app: HTMLElement, render: RenderContext) {
   }
 
   // 解析 URL 参数 — 朋友分享的 ?room=XXXX 自动加入
-  let autoJoinRoom: string | undefined = (() => {
+  const invitation: string | undefined = (() => {
     const code = new URLSearchParams(location.search).get('room')
     if (code) window.history.replaceState(null, '', location.pathname) // 即时清理 URL
     return code ?? undefined
@@ -220,12 +221,11 @@ function startGame(app: HTMLElement, render: RenderContext) {
         openGallery(el, avatars, render, audio, present)
       },
     })
-    const hideShortcut = showTableShortcut(frontControls, code => {
+    const hideShortcut = showTableShortcut(frontControls, (code, token) => {
       unlock()
-      autoJoinRoom = code
       menu.remove()
       leave()
-      startOnline()
+      startOnline(code, token)
     })
     const ray = new THREE.Raycaster()
     const ndc = new THREE.Vector2()
@@ -250,36 +250,33 @@ function startGame(app: HTMLElement, render: RenderContext) {
     void avatars.ready.then(present)
   }
 
-  const startOnline = (): void => {
+  const startOnline = (autoJoinRoom?: string, resumeToken?: string): void => {
     app.dataset.screen = 'lobby'
     avatars.hide() // 联机对局进入大厅时隐藏角色
     createLobby(app, {
       serverUrl: wsUrl,
       onSeated: () => audio.seated(),
       playerName: '',
-      autoJoinRoom,
+      autoJoinRoom, resumeToken,
       onStart: (transport: ClientTransport, _localSeat: Seat, msg: ServerMessage & { type: 'game_start' }) => {
-        autoJoinRoom = undefined
         app.dataset.screen = 'table'
         session.deactivate()
         online = new OnlineSession(transport, { table, hand, hud, render, effects, audio, avatars }, msg)
       },
       onJoinGame: (transport: ClientTransport, msg: ServerMessage & { type: 'game_sync' }) => {
-        autoJoinRoom = undefined
         app.dataset.screen = 'table'
         session.deactivate()
         online = new OnlineSession(transport, { table, hand, hud, render, effects, audio, avatars }, msg)
       },
       onBack: () => {
-        autoJoinRoom = undefined
         showMenu()
       },
     })
   }
 
-  // 自动加入房间（分享链接）→ 跳过菜单，直接进大厅
-  if (autoJoinRoom) {
-    startOnline()
+  // 已有会话的原页保留邀请直达。新页面仅有设备记录时，先让玩家确认接手座位。
+  if (invitation && (readSeatToken(invitation) || recentTable()?.code !== invitation)) {
+    startOnline(invitation)
   } else {
     showMenu()
   }
