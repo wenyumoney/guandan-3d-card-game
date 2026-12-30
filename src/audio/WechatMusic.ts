@@ -178,8 +178,12 @@ export class WechatMusic {
     try {
       if (!this.buffer) {
         progress()
-        const response = await fetch(this.url, { signal: request.signal, priority: 'high' })
-        if (!response.ok) throw Error('配乐读取失败')
+        // 原生播放器可能只缓存了 MP3 开头一段。内嵌浏览器复用同一 URL 时，
+        // 即使报告 200 也可能只返回这段残缺数据。解码请求使用独立地址，且不复用缓存。
+        const response = await fetch(this.url + '?playback=decoded', {
+          signal: request.signal, priority: 'high', cache: 'no-store',
+        })
+        if (!response.ok || response.status === 206) throw Error('配乐读取失败')
         const bytes = await musicBytes(response, progress)
         if (request !== this.request) return
         // 24 kHz 立体声的最长曲目约 23 MiB。只留当前一首，避免占用双倍解码内存。

@@ -179,16 +179,35 @@ test('微信播放请求一直挂起，连续触控也能在限时后自动切�
     }
   })
   await page.goto('/')
+  let decoding = false
+  page.on('request', request => {
+    if (request.url().endsWith('/misty-bridge-mobile.mp3?playback=decoded')) decoding = true
+  })
   await page.locator('.menu-start').tap()
   await page.locator('#btn-settings').tap()
   await expect(page.locator('body')).toHaveAttribute('data-attempts','1')
-  await expect(page.locator('#btn-retry-music')).toHaveAttribute('data-state','backup', {timeout: 13000})
+  // 先断言及时发起备用播放，再单独检查网络读取和解码完成。
+  await expect.poll(() => decoding, {timeout: 9000}).toBe(true)
+  await expect(page.locator('#btn-retry-music')).toHaveAttribute('data-state','backup', {timeout: 30000})
   await expect(player(page)).toHaveCount(0)
 })
 
 test('微信首页明确开启音乐并在设置里手动切换两种播放器', async ({page},info) => {
   await page.addInitScript(() => {
     localStorage.setItem('guandan.prefs', JSON.stringify({muted:true,volume:0,musicVolume:0,fxVolume:0}))
+  })
+  const decodedUrls: string[] = []
+  await page.route('**/audio/misty-bridge-mobile.mp3*', async route => {
+    const request = route.request()
+    if (request.resourceType() === 'fetch') {
+      decodedUrls.push(request.url())
+      // 复现中途停止原生播放后，再读相同地址只能读到部分缓存的情况。
+      if (!new URL(request.url()).search) {
+        await route.fulfill({status:206, body:'truncated'})
+        return
+      }
+    }
+    await route.continue()
   })
   await page.setViewportSize({width: 360,height: 780})
   await page.goto('/')
@@ -211,6 +230,7 @@ test('微信首页明确开启音乐并在设置里手动切换两种播放器',
   await page.screenshot({path:info.outputPath('music-settings.png')})
   await retry.tap()
   await expect(retry).toHaveText('切回默认')
+  expect(decodedUrls).toEqual([new URL('/audio/misty-bridge-mobile.mp3?playback=decoded', page.url()).href])
   await expect(player(page)).toHaveCount(0)
   await retry.tap()
   await playing(page)
@@ -224,7 +244,7 @@ test('微信备用曲目载入期间静音，迟到的响应不会在后台或�
   let release!: () => void
   const held = new Promise<void>(resolve => { release = resolve })
   let buffered = false
-  await page.route('**/audio/misty-bridge-mobile.mp3', async route => {
+  await page.route('**/audio/misty-bridge-mobile.mp3*', async route => {
     if (route.request().resourceType() === 'fetch') {
       buffered = true
       await held
@@ -249,13 +269,13 @@ test('微信备用曲目载入期间静音，迟到的响应不会在后台或�
     await expect(retry).toHaveAttribute('data-state','backup')
     await retry.tap()
     await playing(page)
-    await expect(player(page)).toHaveAttribute('src','/audio/night-table-mobile.mp3')
+    await expect(player(page)).toHaveJSProperty('currentSrc', new URL('/audio/night-table-mobile.mp3', page.url()).href)
   } finally { release() }
 })
 
 test('微信首包慢于 6.5 秒时保留原媒体请求，不抢先中断改下整首', async ({page}) => {
   let media = 0, alternate = 0
-  await page.route('**/audio/misty-bridge-mobile.mp3', async route => {
+  await page.route('**/audio/misty-bridge-mobile.mp3*', async route => {
     if (route.request().resourceType() === 'media') {
       if (++media === 1) await new Promise(resolve => setTimeout(resolve, 7200))
     } else alternate++
