@@ -81,11 +81,17 @@ export function bakeTeaLight() {
 }
 
 function liveLight(renderer: THREE.WebGLRenderer) {
+  // WebGL 2 可采样半浮点贴图，不代表能把每一面渲染到半浮点帧缓冲。
+  // 仅在预烘焙文件不可用时检查能力，缺少扩展则保留桌面直接光照。
+  const supported = () => renderer.extensions.has('EXT_color_buffer_float') ||
+    renderer.extensions.has('EXT_color_buffer_half_float')
+  if (!supported()) return null
   let target = teaLight(renderer)
   return {
     get texture() { return target.texture },
     restore() {
       // 驱动已回收旧上下文的纹理、帧缓冲和深度缓冲，不能用新上下文删除旧句柄。
+      if (!supported()) return null
       target = teaLight(renderer)
       return target.texture
     },

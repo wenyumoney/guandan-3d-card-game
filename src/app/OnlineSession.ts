@@ -298,6 +298,9 @@ export class OnlineSession {
           this.trickLog = []
           this.deps.hud.setTrickLog([])
         }
+        // 服务器首轮通知可能赶在低帧率手机的首张发牌动画之前。
+        // 全桌都应看得到手牌，只有取得牌权的人可以操作。
+        this.deps.hand.finishDeal()
         this.displayCounts(msg.seat)
         if (msg.seat === this.localSeat) {
           this.onMyTurn()
@@ -406,8 +409,6 @@ export class OnlineSession {
 
   // ── 我的回合 ──
   private onMyTurn(): void {
-    // 服端发牌等待时间不随本机动画速度变化。开放输入前保证整手牌都可命中。
-    this.deps.hand.finishDeal()
     this.deps.hud.setTurn('轮到你')
     const ids = this.playableIds()
     this.deps.hand.setPlayable(ids)

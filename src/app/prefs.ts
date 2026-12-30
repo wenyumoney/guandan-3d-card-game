@@ -68,7 +68,7 @@ function mergePrefs(base: Prefs, values: Partial<Prefs>): Prefs {
   // 速度为零会导致发牌补间永远无法完成。
   if (speed === 0.7 || speed === 1 || speed === 1.5) next.speed = speed
   if (typeof muted === 'boolean') next.muted = muted
-  if (typeof musicTrack === 'string' && Object.hasOwn(tracks, musicTrack)) next.musicTrack = musicTrack
+  if (typeof musicTrack === 'string' && Object.prototype.hasOwnProperty.call(tracks, musicTrack)) next.musicTrack = musicTrack
   for (const key of ['volume', 'musicVolume', 'fxVolume', 'rainVolume'] as const) {
     const level = values[key]
     if (typeof level === 'number' && level >= 0 && level <= 1) next[key] = level

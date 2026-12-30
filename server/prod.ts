@@ -9,6 +9,8 @@ import { pipeline } from 'node:stream/promises'
 import { join, extname } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { WebSocketServer } from 'ws'
+import { homedir } from 'node:os'
+import { openRoomStore, type RoomStore } from './room-store.js'
 import { attachGameServer } from './socket.js'
 
 const PORT = parseInt(process.env.PORT ?? '8787', 10)
@@ -108,14 +110,17 @@ class TableServer extends Server {
   private readonly sockets = new WebSocketServer({ server: this, maxPayload: 16384 })
   private stopping = false
 
-  constructor(handler: RequestListener) {
+  private readonly rooms: ReturnType<typeof attachGameServer>
+
+  constructor(handler: RequestListener, store?: RoomStore) {
     super(handler)
-    attachGameServer(this.sockets)
+    this.rooms = attachGameServer(this.sockets, store)
   }
 
   override close(done?: (err?: Error) => void): this {
     if (!this.stopping) {
       this.stopping = true
+      this.rooms.prepareShutdown()
       this.sockets.close()
       for (const socket of this.sockets.clients) socket.terminate()
     }
@@ -123,7 +128,7 @@ class TableServer extends Server {
   }
 }
 
-export function createProductionServer(directory = DIST) {
+export function createProductionServer(directory = DIST, stateDir?: string) {
   return new TableServer(async (req, res) => {
     let path = (req.url ?? '/').split('?')[0]
     if (path === '/') path = '/index.html'
@@ -151,12 +156,15 @@ export function createProductionServer(directory = DIST) {
         res.end('Server error')
       }
     }
-  })
+  }, stateDir ? openRoomStore(stateDir, directory) : undefined)
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const host = process.env.GUANDAN_HOST ?? '0.0.0.0'
-  const server = createProductionServer()
+  // 生产数据独立于工作树，换版时不会覆盖。临时端口的本机探针默认不写档。
+  const stateDir = process.env.GUANDAN_STATE_DIR ||
+    (PORT ? join(homedir(), '.local', 'state', 'guandan3d', String(PORT)) : undefined)
+  const server = createProductionServer(DIST, stateDir)
   const shutdown = () => { server.close() }
   process.once('SIGINT', shutdown)
   process.once('SIGTERM', shutdown)

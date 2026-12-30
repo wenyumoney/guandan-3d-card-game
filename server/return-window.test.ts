@@ -29,7 +29,7 @@ afterEach(() => {
 })
 
 // 首副北家头游，南家接风后双下，第二副北、南同时手选还贡。
-function waiting() {
+function waiting(startNext = true) {
   const clients = SEATS.map(endpoint)
   const host = rooms.createRoom('南', clients[0].ws, true)
   const code = host.roomCode
@@ -53,10 +53,10 @@ function waiting() {
       lead = !step.turnNotify.table
     }
   }
-  vi.advanceTimersByTime(5000)
+  if (startNext) vi.advanceTimersByTime(5000)
   const message = clients[2].events[0]
-  if (message.type !== 'return_prompt') throw new Error('未收到还贡邀请')
-  const offerId = message.returnWindow.offerId
+  if (startNext && message?.type !== 'return_prompt') throw new Error('未收到还贡邀请')
+  const offerId = message?.type === 'return_prompt' ? message.returnWindow.offerId : undefined
   const offer = (s: Seat, cardId: string) => ({ kind: 'tributeReturn', seat: s, cardId, offerId })
   const submit = (seat: Seat, cardId: string) => rooms.handleAction(code, id(seat), offer(seat, cardId))
   const sync = (seat: Seat) => rooms.getGameSyncData(code, id(seat)) as Extract<ServerMessage, { type: 'game_sync' }>
@@ -165,7 +165,9 @@ it('旧客户端在双贡期间接管首出席时等待手选，开局后才轮�
 it('回座保留期结束时清理还贡倒计时、释放房间，无遗留回调', () => {
   const { code, leave } = waiting()
   for (const s of SEATS) leave(s)
-  vi.advanceTimersByTime(90_000)
+  vi.advanceTimersByTime(599_999)
+  expect(rooms.getRoomInfo(code)).not.toBeNull()
+  vi.advanceTimersByTime(1)
   expect(rooms.getRoomInfo(code)).toBeNull()
   expect(vi.getTimerCount()).toBe(0)
 })
@@ -192,4 +194,96 @@ it('单贡只允许原手牌，给队友还牌仍由末游首出，超过截止�
   window.finish()
   expect(deal.hands).toEqual(prepareRound(5, '3', [0, 1, 3, 2]).hands)
   expect(deal.firstSeat).toBe(2)
+})
+
+function keepSnapshots() {
+  let saved: import('./room').SavedRoom | undefined
+  const open = () => new RoomManager(1, {
+    put(room) { saved = JSON.parse(JSON.stringify(room)) },
+    load() { return saved ? [saved] : [] },
+    forget() { saved = undefined },
+    close() {},
+  })
+  rooms.dispose()
+  rooms = open()
+  return () => {
+    rooms.prepareShutdown()
+    rooms.dispose()
+    rooms = open()
+  }
+}
+
+it('双贡已确认一席后重启，保留编号、未公开选择、计时和剩余手牌', () => {
+  const reboot = keepSnapshots()
+  const { submit, sync, resume } = waiting()
+  vi.advanceTimersByTime(3400)
+  const before = sync(0)
+  expect(submit(2, 'H-10-0').ok).toBe(true)
+  reboot()
+  vi.advanceTimersByTime(120_000)
+  expect(resume(0).returnWindow).toEqual(before.returnWindow)
+  expect(resume(2).returnWindow?.submitted).toBe(true)
+  expect(resume(1).returnWindow?.choices).toBeUndefined()
+  expect(resume(3).handCounts).toEqual([28,26,28,26])
+  expect(submit(2, 'H-10-0').ok).toBe(false)
+  expect(submit(0, 'S-10-1').ok).toBe(true)
+  expect(sync(0).handCounts).toEqual([27,27,27,27])
+  expect(sync(1).hand.concat(sync(3).hand).map(c=>c.id)).toEqual(expect.arrayContaining(['H-10-0','S-10-1']))
+  expect(sync(2).level).toBe('5')
+})
+
+it('重启不延长已经离线的保座期，空房过期后从存档消失', () => {
+  const reboot = keepSnapshots()
+  const { code, leave } = waiting()
+  for (const s of SEATS) leave(s)
+  vi.advanceTimersByTime(410_000)
+  reboot()
+  vi.advanceTimersByTime(189_999)
+  expect(rooms.getRoomInfo(code)).not.toBeNull()
+  vi.advanceTimersByTime(1)
+  reboot()
+  expect(rooms.getRoomInfo(code)).toBeNull()
+})
+
+it('结算期重启保留名次与升级，无人在线不发牌，四人回座后只发一次下一副', () => {
+  const reboot = keepSnapshots()
+  const { sync, resume, clients } = waiting(false)
+  const before = sync(0)
+  expect(before.settling).toBe(true)
+  reboot()
+  vi.advanceTimersByTime(42_000)
+  for (const s of SEATS) {
+    const after = resume(s)
+    expect(after.finished).toEqual(before.finished)
+    expect(after.settlement).toEqual(before.settlement)
+    expect(after.hand).toEqual(sync(s).hand)
+  }
+  vi.advanceTimersByTime(4999)
+  expect(sync(0).settling).toBe(true)
+  vi.advanceTimersByTime(1)
+  expect(sync(0).level).toBe('5')
+  expect(sync(0).returnWindow?.choices).toContain('S-10-1')
+  expect(clients.map(p=>p.events.map(m=>m.type))).toEqual(SEATS.map(()=>['return_prompt']))
+})
+
+it('重启后先回来的玩家不会立即触发对手代打，同伴接回后取消待执行任务', () => {
+  const reboot = keepSnapshots()
+  const clients = SEATS.map(endpoint)
+  const host = rooms.createRoom('南', clients[0].ws, true)
+  const code = host.roomCode
+  const people = [host, ...clients.slice(1).map(c => rooms.joinRoom(code, '客', c.ws, true))]
+  for (const s of SEATS) rooms.selectSeat(code, people[s].playerId!, s)
+  const current = rooms.startGame(code, host.playerId).firstTurn!.seat
+  const other = (current + 2) % 4 as Seat
+  const ai = vi.spyOn(GameCoordinator.prototype,'aiDecide')
+  reboot()
+  vi.advanceTimersByTime(60_000)
+  const resume = (s:Seat) => rooms.joinRoom(code, '回桌', endpoint().ws, true, people[s].resumeToken)
+  expect(resume(other).ok).toBe(true)
+  vi.advanceTimersByTime(29_999)
+  expect(ai).not.toHaveBeenCalled()
+  expect(resume(current).ok).toBe(true)
+  vi.advanceTimersByTime(6000)
+  expect(ai).not.toHaveBeenCalled()
+  expect(rooms.getGameSyncData(code,people[current].playerId!)?.currentTurn).toBe(current)
 })

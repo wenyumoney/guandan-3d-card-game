@@ -16,7 +16,6 @@ interface Offer {
 
 /** 一副最多两名手选者，各自的选择保密，全部确认或到时后才一次性交换。 */
 export class PendingReturns {
-  readonly id = randomUUID()
   private readonly offers = new Map<Seat, Offer>()
   private timer?: ReturnType<typeof setTimeout>
   private left = 20_000
@@ -26,6 +25,7 @@ export class PendingReturns {
     readonly deal: DealNotice & { hands: Card[][] },
     level: NormalRank,
     owner: (seat: Seat) => string | undefined,
+    readonly id: string = randomUUID(),
   ) {
     if (!deal.tribute) return
     for (const transfer of deal.tribute.returns) {
@@ -38,6 +38,32 @@ export class PendingReturns {
       const original = deal.hands[from].filter(c => c.id !== received)
       this.offers.set(from, { playerId, transfer, choices: returnChoices(original, level) })
     }
+  }
+
+  snapshot() {
+    const { tribute, firstSeat, turnedCard } = this.deal
+    return {
+      id: this.id, left: this.remainingMs, tribute, firstSeat, turnedCard,
+      offers: [...this.offers].map(([seat, offer]) => ({
+        seat, playerId: offer.playerId, selected: offer.selected?.id,
+      })),
+    }
+  }
+
+  static restore(data: ReturnType<PendingReturns['snapshot']>, hands: Card[][], level: NormalRank) {
+    // 存档的手牌已撤销自动还牌，不能在构造函数里再移动一次。
+    const pending = new PendingReturns({ ...data, hands }, level, () => undefined, data.id)
+    pending.left = data.left
+    for (const { seat, playerId, selected } of data.offers) {
+      const transfer = data.tribute?.returns.find(t => t.from === seat)
+      const received = data.tribute?.transfers.find(t => t.to === seat)
+      if (!transfer || !received) throw Error('还贡存档不完整')
+      const choices = returnChoices(hands[seat].filter(c => c.id !== received.card.id), level)
+      const card = choices.find(c => c.id === selected)
+      if (selected && !card) throw Error('已确认还贡牌不匹配')
+      pending.offers.set(seat, { playerId, transfer, choices, selected: card })
+    }
+    return pending
   }
 
   get complete(): boolean {

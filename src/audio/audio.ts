@@ -54,13 +54,29 @@ export function createAudio(onMusicError?: () => void): AudioApi {
   let music: HTMLAudioElement | null = null
   let musicGain: GainNode | null = null
   let musicNeedsGesture = false
+  let nativeMusic = false
 
   const masterGain = (): number => muted || document.hidden ? 0 : 0.9 * volume
 
   function ensure(): boolean {
-    if (ctx) return true
+    if (ctx && ctx.state !== 'closed') return true
+    if (ctx) {
+      // 系统回收了混音器。旧媒体元素已绑定失效的上下文，不能在新总线上再次接线。
+      music?.pause()
+      music?.remove()
+      music = musicGain = master = ctx = null
+      nativeMusic = false
+      loadedTrack = undefined
+      sounds = rain = undefined
+      clearTimeout(switchTimer)
+      switchTimer = undefined
+    }
     const AC = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
-    if (!AC) return false
+    // 部分内嵌浏览器没有 Web Audio，但可以通过原生媒体播放器播配乐。
+    if (!AC || nativeMusic) {
+      nativeMusic = true
+      return true
+    }
     // 设备可能暂时被占用。总线就绪后才保留上下文，失败时允许下一次手势重试。
     let audio: AudioContext | undefined
     try {
@@ -68,19 +84,23 @@ export function createAudio(onMusicError?: () => void): AudioApi {
       const output = audio.createGain()
       output.gain.value = masterGain()
       // 只让密集叠加的峰值触发限制，常规抽牌与擦过桌面的弱音保持原动态。
-      const limiter = audio.createDynamicsCompressor()
-      limiter.threshold.value = -5
-      limiter.knee.value = 4
-      limiter.ratio.value = 14
-      limiter.attack.value = .002
-      limiter.release.value = .16
-      output.connect(limiter).connect(audio.destination)
+      if (typeof audio.createDynamicsCompressor === 'function') {
+        const limiter = audio.createDynamicsCompressor()
+        limiter.threshold.value = -5
+        limiter.knee.value = 4
+        limiter.ratio.value = 14
+        limiter.attack.value = .002
+        limiter.release.value = .16
+        output.connect(limiter)
+        limiter.connect(audio.destination)
+      } else output.connect(audio.destination)
       sounds = new Foley(audio, output)
       rain = new Rain(audio, output)
       master = output
       ctx = audio
+      nativeMusic = typeof audio.createMediaElementSource !== 'function'
     } catch {
-      void audio?.close().catch(() => {})
+      void audio?.close?.()?.catch(() => {})
       return false
     }
     rain.mix(masterGain() ? rainVolume : 0)
@@ -89,13 +109,13 @@ export function createAudio(onMusicError?: () => void): AudioApi {
   }
 
   function syncMusic(): void {
-    if (!bgmOn || !ctx || !master || !masterGain() || !musicVolume) {
+    if (!bgmOn || (!nativeMusic && (!ctx || !master || ctx.state === 'closed')) || !masterGain() || !musicVolume) {
       music?.pause()
       return
     }
     if (switchTimer !== undefined || musicNeedsGesture) return
     if (!music) {
-      // iOS 不允许直接调节媒体音量。接通总线后才挂载和赋予音源，避免失败后直放。
+      // 能使用媒体节点时始终先接通总线，临时接线失败不绕开音量控制。
       try {
         const player = new Audio()
         player.id = 'table-bgm'
@@ -103,22 +123,29 @@ export function createAudio(onMusicError?: () => void): AudioApi {
         player.loop = true
         player.preload = 'none'
         player.onerror = () => { if (player.error) onMusicError?.() }
-        const gain = ctx.createGain()
-        gain.gain.value = musicVolume
-        ctx.createMediaElementSource(player).connect(gain).connect(master)
+        if (!nativeMusic && ctx && master) {
+          const gain = ctx.createGain()
+          gain.gain.value = musicVolume
+          ctx.createMediaElementSource(player).connect(gain)
+          gain.connect(master)
+          musicGain = gain
+        }
         document.body.appendChild(player)
-        musicGain = gain
         music = player
       } catch {
         musicNeedsGesture = true
         return
       }
     }
+    if (nativeMusic) {
+      // 不接受媒体音量设置的设备仍通过 pause 响应静音、音量归零与切后台。
+      try { music.volume = masterGain() * musicVolume } catch { /* 仅系统音量可用 */ }
+    }
     if (loadedTrack !== chosenTrack) {
       const change = !!loadedTrack
       loadedTrack = chosenTrack
       music.src = import.meta.env.BASE_URL + 'audio/' + tracks[chosenTrack].file
-      if (change && musicGain) {
+      if (change && ctx && musicGain) {
         const gain = musicGain.gain
         gain.cancelScheduledValues(ctx.currentTime)
         gain.setValueAtTime(0, ctx.currentTime)
@@ -127,7 +154,7 @@ export function createAudio(onMusicError?: () => void): AudioApi {
     }
     if (music.paused && !music.error) {
       // 切后台或自动播放策略可能中断 play，下一次用户手势会继续尝试。
-      void music.play().catch(() => {})
+      try { void music.play()?.catch(() => {}) } catch { musicNeedsGesture = true }
     }
   }
 
@@ -158,7 +185,10 @@ export function createAudio(onMusicError?: () => void): AudioApi {
   }
 
   function syncMix(): void {
-    if (!ctx) return
+    if (!ctx || ctx.state === 'closed') {
+      syncMusic()
+      return
+    }
     rain?.mix(masterGain() ? rainVolume : 0)
     sounds?.mix(fxVolume, masterGain() > 0)
     master?.gain.setTargetAtTime(masterGain(), ctx.currentTime, 0.025)
@@ -179,24 +209,35 @@ export function createAudio(onMusicError?: () => void): AudioApi {
 
   function resumeContext(): void {
     if (ctx && ctx.state !== 'running' && ctx.state !== 'closed' && !document.hidden) {
-      void ctx.resume().catch(() => {})
+      try { void ctx.resume?.()?.catch(() => {}) } catch { /* 等待下一次手势 */ }
     }
   }
 
-  document.addEventListener('visibilitychange', () => {
+  function syncVisibility(): void {
     if (!document.hidden) resumeContext()
     syncMix()
+  }
+  document.addEventListener('visibilitychange', syncVisibility)
+  window.addEventListener('pageshow', event => {
+    if (event.persisted) syncVisibility()
   })
 
+  function unlock(): void {
+    if (!ensure()) return
+    resumeContext()
+    sounds?.retry()
+    rain?.retry()
+    musicNeedsGesture = false
+    if (!music || music.paused) syncMusic()
+  }
+
+  // 微信可能在首次触控后才开放媒体能力。只补试已经请求的声音，不替未操作的玩家开播。
+  document.addEventListener('WeixinJSBridgeReady', () => {
+    if (bgmOn && masterGain()) unlock()
+  }, { once: true })
+
   return {
-    unlock() {
-      if (!ensure()) return
-      resumeContext()
-      sounds?.retry()
-      rain?.retry()
-      musicNeedsGesture = false
-      if (!music || music.paused) syncMusic()
-    },
+    unlock,
     setMuted(m) {
       muted = m
       syncMix()
@@ -222,8 +263,8 @@ export function createAudio(onMusicError?: () => void): AudioApi {
     getMix: () => ({
       ...sounds?.getState(),
       ...rain?.state,
-      master: master?.gain.value ?? 0,
-      music: musicGain?.gain.value ?? 0,
+      master: master?.gain.value ?? (nativeMusic ? masterGain() : 0),
+      music: musicGain?.gain.value ?? (nativeMusic && music ? musicVolume : 0),
       context: ctx?.state ?? 'idle',
     }),
     startBgm() {

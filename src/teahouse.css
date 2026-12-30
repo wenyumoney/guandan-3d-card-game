@@ -486,3 +486,45 @@ button[aria-pressed="true"] .sound-on, button[aria-pressed="false"] .sound-off {
   border: 1px solid #ffe8ba; color: #112e31; background: #f2cc8c; font-size: 16px; font-weight: bold;
 }
 .graphics-status button:active { transform: scale(.96); }
+
+/* 不依赖 :has() 的导航层级，微信旧内核也能点击音量和回桌入口。 */
+@supports not selector(:has(*)) {
+  #app[data-screen="menu"] #front-controls { display: flex; }
+  #app[data-screen="menu"] #hud, #app[data-screen="lobby"] #hud { visibility: hidden; }
+  #app[data-screen="menu"] #preparing, #app[data-screen="lobby"] #preparing { display: none; }
+  #app[data-screen="gallery"] #front-controls { display: flex; }
+  #app[data-screen="gallery"] #front-rejoin { display: none; }
+}
+
+/* 没有容器查询的内置浏览器。手机竖持时 #app 会转成横屏，短边即牌桌高度。 */
+@supports not (width: 1cqw) {
+  #front-controls { --key: 44px; gap: 8px; top: max(8px,var(--safe-top)); right: max(12px,var(--safe-right)); }
+  #front-controls #front-rejoin { padding: 0 12px; font-size: 14px; }
+  #front-rain { font-size: 14px; }
+  .menu-card { gap: 6px; margin-left: max(var(--safe-left),5%); width: clamp(180px,27%,330px); }
+  .menu-mark span, .menu-sub { font-size: 13px; }
+  .menu-title { font-size: min(11vmax,17vmin); -webkit-background-clip: text; }
+  .menu-sub { margin: 2px 0 6px; }
+  #menu button { font-size: 16px; min-height: 42px; }
+  #menu .menu-diff button, #menu .menu-help-btn { min-height: 34px; font-size: 14px; }
+  .menu-help { max-height: 88vh; }
+  #lobby .lobby-container { width: 94%; max-width: 710px; max-height: 94%; padding: 10px 16px; overflow-y: auto; }
+  #lobby .lobby-room:not([hidden]) { display: grid; grid-template-columns: 44% 1fr 1fr; align-items: center; gap: 4px; }
+  #lobby .seat-grid { grid-column: 1; grid-row: 1/6; grid-template-columns: repeat(3,1fr); grid-template-rows: repeat(3,19vmin); gap: 2px; margin: 0; }
+  #lobby .seat-slot { min-width: 0; padding: 1px; }
+  #lobby .seat-slot .seat-desc, #lobby .room-code-label { display: none; }
+  #lobby .room-code-bar, #lobby .room-code-tip, #lobby #player-list, #lobby #room-status { grid-column: 2/4; margin: 0; }
+  #lobby .room-code-big { font-size: 24px; }
+  #lobby #btn-start, #lobby #btn-leave { padding: 4px; margin: 0; min-height: 42px; width: 100%; }
+  #hud .topbar { top: max(var(--safe-top),3px); gap: 4px; padding: 2px 6px; font-size: 12px; }
+  #hud .topbar .mute { min-width: 40px; min-height: 38px; }
+  #hud .topbar .group, #hud .topbar .brand, #hud.online .diff, #hud .msg:empty { display: none; }
+  #hud .seat { padding: 3px 5px; gap: 3px; font-size: 11px; }
+  #hud .seat[data-seat="1"] { left: 78%; }
+  #hud .seat[data-seat="2"] { left: 62%; }
+  #hud .seat[data-seat="3"] { left: 22%; }
+  #hud .msg { top: 44px; max-width: 30%; font-size: 12px; }
+  #hud .controls { bottom: calc(3px + var(--safe-bottom)); gap: 5px; }
+  #hud .controls button, #hud .controls button.sort { padding: 3px 10px; min-width: 42px; min-height: 40px; font-size: 14px; }
+  #hud #hud-settings { top: 46px; max-height: calc(100% - 54px); width: 90%; gap: 6px; padding: 0 12px 12px; }
+}

@@ -1,0 +1,125 @@
+import { expect, test, type Page } from '@playwright/test'
+
+// Chromium 触屏仿真。UA 只用于走微信入口，实际缺失的能力在下方逐项模拟。
+test.use({
+  viewport: { width: 412, height: 915 }, deviceScaleFactor: 3, isMobile: true, hasTouch: true,
+  userAgent: 'Mozilla/5.0 (Linux; Android 12; HUAWEI; wv) AppleWebKit/537.36 Chrome/87.0.4280.141 Mobile Safari/537.36 MicroMessenger/8.0',
+})
+
+type Box = { w: number; h: number; cx: number; cy: number; valid: boolean }
+type Scene = {
+  renderer: { calls: number; frame: number }
+  handDealing: boolean
+  avatars: { visible: boolean; loaded: boolean }
+  layout: { viewport: { w: number; h: number }; hand: Box; avatars: Box[] }
+}
+
+async function enter(page: Page) {
+  await page.locator('.menu-online').tap()
+  await page.locator('#player-name').fill('触屏验证')
+  await page.locator('#btn-create').tap()
+  await page.locator('#seat-0').tap()
+  await page.locator('#btn-start').tap()
+  await expect(page.locator('#lobby')).toHaveCount(0)
+}
+
+async function tableReady(page: Page) {
+  await page.waitForFunction(() => {
+    const s = window.__THREE_GAME_DIAGNOSTICS__!() as Scene
+    return window.__READY__ && s.avatars.loaded && s.avatars.visible && s.layout.hand.valid &&
+      !s.handDealing && s.renderer.calls > 60 && s.layout.avatars.length === 3
+  }, undefined, { timeout: 16000 })
+  await expect(page.locator('#preparing')).toHaveCount(0)
+}
+
+// 在同一渲染帧直接取回 WebGL 颜色缓冲。即使 DOM 里有操作按钮，网格数据也存在，
+// 空白画布或全部丢失的纹理仍然会导致断言失败。采样区域使用牌与动物的实际投影。
+async function painted(page: Page) {
+  return page.evaluate(() => new Promise<number[]>(resolve => requestAnimationFrame(() => {
+    const {layout} = window.__THREE_GAME_DIAGNOSTICS__!() as Scene
+    const gl = document.querySelector('canvas')!.getContext('webgl2')!
+    const w = gl.drawingBufferWidth, h = gl.drawingBufferHeight
+    const sx = w / layout.viewport.w, sy = h / layout.viewport.h
+    function ratio(box: Box, match: (r: number, g: number, b: number) => boolean) {
+      const width = Math.round(.8 * sx * box.w), height = Math.round(.8 * sy * box.h)
+      const pixels = new Uint8Array(width * height * 4)
+      gl.readPixels(Math.round(sx * box.cx - width/2), Math.round(h - sy * box.cy - height/2),
+        width, height, gl.RGBA, gl.UNSIGNED_BYTE, pixels)
+      let points = 0
+      for (let i = 0; i < pixels.length; i += 4) {
+        if (match(pixels[i],pixels[i+1],pixels[i+2])) points++
+      }
+      return points / (width * height)
+    }
+    const white = (r: number, g: number, b: number) => r > 165 && g > 157 && b > 138
+    const [rabbit, owl, cat] = layout.avatars
+    resolve([ratio(layout.hand, white), ratio(rabbit, white),
+      ratio(owl, (r,g,b) => r > 154 && g > 88 && b < 106),
+      ratio(cat, (r,g,b) => r > 127 && g < 99 && b < 80)])
+  })))
+}
+
+test('安卓内置浏览器没有 roundRect、解压或浮点渲染扩展时，竖屏联机仍能画出三只茶宠与手牌', async ({page}, info) => {
+  const errors: string[] = []
+  page.on('pageerror', e => errors.push(e.message))
+  page.on('console', e => {
+    if (/GL_INVALID|INVALID_OPERATION|Shader Error/i.test(e.text())) errors.push(e.text().slice(0,120))
+  })
+  await page.addInitScript(() => {
+    Object.defineProperty(CanvasRenderingContext2D.prototype, 'roundRect', { value: undefined })
+    Object.defineProperty(window, 'DecompressionStream', { value: undefined })
+    const original = WebGL2RenderingContext.prototype.getExtension
+    WebGL2RenderingContext.prototype.getExtension = function(name: string) {
+      return name.startsWith('EXT_color_buffer') ? null : Reflect.apply(original, this, [name])
+    }
+  })
+  await page.goto('/')
+  await enter(page)
+  await tableReady(page)
+  const [hand, rabbit, owl, cat] = await painted(page)
+  expect(hand).toBeGreaterThan(.25)
+  expect(rabbit).toBeGreaterThan(.065)
+  expect(owl).toBeGreaterThan(.006)
+  expect(cat).toBeGreaterThan(.065)
+  await page.screenshot({path:info.outputPath('portrait-online.png')})
+  // 模拟内置浏览器收起工具栏后延迟调整容器，故意不派发 window.resize。
+  await page.locator('#app').evaluate(app => { app.style.width = '822px' })
+  await expect.poll(() => page.evaluate(() =>
+    (window.__THREE_GAME_DIAGNOSTICS__!() as Scene).layout.viewport.w)).toBe(822)
+  expect((await painted(page))[0]).toBeGreaterThan(.25)
+  expect(errors).toEqual([])
+})
+
+test('并行编译标志不返回且封面模型首次失败时，坐上牌桌后恢复模型，首帧不会卡住', async ({page}) => {
+  const errors: string[] = []
+  page.on('pageerror', e => errors.push(e.message))
+  let recover = false, attempts = 0
+  await page.route('**/models/guardians.glb', route => {
+    if (!recover) return route.abort()
+    attempts++
+    return route.continue()
+  })
+  await page.addInitScript(() => {
+    const gl = WebGL2RenderingContext.prototype
+    const original = gl.getProgramParameter
+    gl.getProgramParameter = function(program, name) {
+      if (name === 0x91b1) {
+        const root = document.documentElement
+        root.dataset.probes = String(Number(root.dataset.probes || 0) + 1)
+        return false
+      }
+      return Reflect.apply(original, this, [program, name])
+    }
+  })
+  const failure = page.waitForEvent('console', { predicate: msg => msg.text().includes('茶宠模型未能载入') })
+  await page.goto('/')
+  await failure
+  recover = true
+  await enter(page)
+  await tableReady(page)
+  expect(attempts).toBe(1)
+  expect((await painted(page))[0]).toBeGreaterThan(.25)
+  const probes = await page.evaluate(() => Number(document.documentElement.dataset.probes || 0))
+  expect(probes).toBeLessThan(250)
+  expect(errors).toEqual([])
+})

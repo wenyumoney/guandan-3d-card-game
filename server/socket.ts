@@ -1,6 +1,7 @@
 // Vite、独立 WS 和生产 HTTP+WS 共用游戏协议及房间生命周期。
 import { WebSocket, type WebSocketServer } from 'ws'
-import { RoomManager } from './room.js'
+import { RoomManager, PersistenceError } from './room.js'
+import type { RoomStore } from './room-store.js'
 import type { ClientMessage } from '../src/net/protocol.js'
 
 function send(ws: WebSocket, message: object): void {
@@ -11,8 +12,8 @@ function nickname(value: unknown): string {
   return typeof value === 'string' ? [...value.trim()].slice(0, 8).join('') || '玩家' : '玩家'
 }
 
-export function attachGameServer(wss: WebSocketServer): RoomManager {
-  const rooms = new RoomManager()
+export function attachGameServer(wss: WebSocketServer, store?: RoomStore): RoomManager {
+  const rooms = new RoomManager(undefined, store)
   // 浏览器会自动回应协议层 ping。检测没有 close 事件的半开连接。
   const pending = new WeakSet<WebSocket>()
   const heartbeat = setInterval(() => {
@@ -128,7 +129,10 @@ export function attachGameServer(wss: WebSocketServer): RoomManager {
     ws.on('message', (raw) => {
       pending.delete(ws)
       try { handle(JSON.parse(raw.toString())) }
-      catch (e) { fail(e instanceof Error && e.message.startsWith('服务器房间已满') ? e.message : '消息格式错误') }
+      catch (e) {
+        if (e instanceof PersistenceError) throw e
+        fail(e instanceof Error && e.message.startsWith('服务器房间已满') ? e.message : '消息格式错误')
+      }
     })
     ws.on('close', () => leave(true))
     ws.on('error', () => ws.terminate())

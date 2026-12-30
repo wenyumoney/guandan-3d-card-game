@@ -28,6 +28,13 @@ import { Tweens } from './render/tween'
 const app = document.getElementById('app')
 if (!app) throw new Error('#app not found')
 
+// 旧版内置浏览器的 vh 可能包含工具栏，按可见高度定位旋转后的桌面。
+if (!CSS.supports('width', '100dvh')) {
+  const fit = () => document.documentElement.style.setProperty('--portrait-length', window.innerHeight + 'px')
+  fit()
+  window.addEventListener('resize', fit)
+}
+
 function mount(app: HTMLElement) {
   const render = createRenderer(app)
   if (!render) {
@@ -70,7 +77,7 @@ function startGame(app: HTMLElement, render: RenderContext) {
     audio.setMusicTrack(track)
     hud.setMusicTrack(track)
   }
-  chooseTrack(prefs.musicTrack && Object.hasOwn(tracks, prefs.musicTrack) ? prefs.musicTrack : defaultTrack)
+  chooseTrack(prefs.musicTrack && Object.prototype.hasOwnProperty.call(tracks, prefs.musicTrack) ? prefs.musicTrack : defaultTrack)
   hud.onMusicTrack(track => {
     chooseTrack(track)
     savePrefs({ musicTrack: track })
@@ -158,6 +165,8 @@ function startGame(app: HTMLElement, render: RenderContext) {
     audio.unlock()
     audio.startBgm()
   }
+  // 移动端拖动选牌后可能没有 click，仍需在用户手势内激活音频。
+  window.addEventListener('touchend', unlock, { capture: true, passive: true })
   window.addEventListener('click', unlock, { capture: true })
   window.addEventListener('keydown', unlock, { capture: true })
 
@@ -182,14 +191,17 @@ function startGame(app: HTMLElement, render: RenderContext) {
     : `${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.host}`
 
   const showMenu = (): void => {
+    app.dataset.screen = 'menu'
     function present() {
       if (!menu.isConnected || menu.classList.contains('viewing')) return
+      app.dataset.screen = 'menu'
       const live = avatars.isLoaded()
       menu.classList.toggle('live', live)
       render.setView(live ? 'menu' : 'table')
       avatars.cover(live)
     }
     function leave() {
+      app.dataset.screen = 'table'
       hideShortcut?.()
       render.setView('table')
       avatars.cover(false)
@@ -203,7 +215,10 @@ function startGame(app: HTMLElement, render: RenderContext) {
         void render.ready.then(() => startLocal(d))
       },
       onOnline: () => { leave(); startOnline() },
-      onGallery: el => openGallery(el, avatars, render, audio, present),
+      onGallery: el => {
+        app.dataset.screen = 'gallery'
+        openGallery(el, avatars, render, audio, present)
+      },
     })
     const hideShortcut = showTableShortcut(frontControls, code => {
       unlock()
@@ -221,7 +236,10 @@ function startGame(app: HTMLElement, render: RenderContext) {
     }
     menu.addEventListener('click', event => {
       const actor = underPointer(event)
-      if (actor) openGallery(menu, avatars, render, audio, present, actor)
+      if (actor) {
+        app.dataset.screen = 'gallery'
+        openGallery(menu, avatars, render, audio, present, actor)
+      }
     })
     let lastHover = -100
     menu.addEventListener('pointermove', event => {
@@ -233,6 +251,7 @@ function startGame(app: HTMLElement, render: RenderContext) {
   }
 
   const startOnline = (): void => {
+    app.dataset.screen = 'lobby'
     avatars.hide() // 联机对局进入大厅时隐藏角色
     createLobby(app, {
       serverUrl: wsUrl,
@@ -241,11 +260,13 @@ function startGame(app: HTMLElement, render: RenderContext) {
       autoJoinRoom,
       onStart: (transport: ClientTransport, _localSeat: Seat, msg: ServerMessage & { type: 'game_start' }) => {
         autoJoinRoom = undefined
+        app.dataset.screen = 'table'
         session.deactivate()
         online = new OnlineSession(transport, { table, hand, hud, render, effects, audio, avatars }, msg)
       },
       onJoinGame: (transport: ClientTransport, msg: ServerMessage & { type: 'game_sync' }) => {
         autoJoinRoom = undefined
+        app.dataset.screen = 'table'
         session.deactivate()
         online = new OnlineSession(transport, { table, hand, hud, render, effects, audio, avatars }, msg)
       },

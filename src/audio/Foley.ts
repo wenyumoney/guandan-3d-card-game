@@ -57,6 +57,8 @@ export class Foley {
     this.bus.gain.value = 0
     this.bus.connect(master)
     // 近处的牌边保留干声。两侧木墙只返回一次低通反射，短尾音给耳机一点房间的宽度。
+    // 声像与反射是可选效果。移动内嵌浏览器缺少这些节点时仍保留干声和总线。
+    if (!ctx.createStereoPanner || !ctx.createDelay || !ctx.createBiquadFilter) return
     const wall = ctx.createBiquadFilter()
     wall.type = 'lowpass'
     wall.frequency.value = 3950
@@ -69,7 +71,10 @@ export class Foley {
       attenuation.gain.value = level
       const side = ctx.createStereoPanner()
       side.pan.value = pan
-      wall.connect(delay).connect(attenuation).connect(side).connect(master)
+      wall.connect(delay)
+      delay.connect(attenuation)
+      attenuation.connect(side)
+      side.connect(master)
     }
   }
 
@@ -209,19 +214,23 @@ export class Foley {
     source.playbackRate.value = compact ? rate * .64 : rate
     const level = this.ctx.createGain()
     level.gain.value = gain
-    const stereo = this.ctx.createStereoPanner()
+    const stereo = this.ctx.createStereoPanner?.()
     const start = Math.max(this.ctx.currentTime, at)
-    if (typeof pan === 'number') stereo.pan.value = pan
-    else {
-      stereo.pan.setValueAtTime(pan[0], start)
-      stereo.pan.linearRampToValueAtTime(pan[1], start + length / RATE / rate * .9)
-    }
-    source.connect(level).connect(stereo).connect(this.bus)
+    source.connect(level)
+    if (stereo) {
+      if (typeof pan === 'number') stereo.pan.value = pan
+      else {
+        stereo.pan.setValueAtTime(pan[0], start)
+        stereo.pan.linearRampToValueAtTime(pan[1], start + length / RATE / rate * .9)
+      }
+      level.connect(stereo)
+      stereo.connect(this.bus)
+    } else level.connect(this.bus)
     this.active.set(source, { gain: level.gain, rank })
     source.onended = () => {
       source.disconnect()
       level.disconnect()
-      stereo.disconnect()
+      stereo?.disconnect()
       this.active.delete(source)
     }
     source.start(start, this.bank ? offset / RATE : 0, length / RATE)

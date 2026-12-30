@@ -39,6 +39,7 @@ export default defineConfig({
   },
   plugins: [wsServerPlugin()],
   build: {
+    target: ['es2020', 'chrome87', 'safari15'],
     rollupOptions: {
       output: {
         manualChunks(id) {

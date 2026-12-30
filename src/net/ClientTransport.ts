@@ -13,6 +13,7 @@ export class ClientTransport {
   private connectionCbs = new Set<ConnectionStateCb>()
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null
   private reconnectDelay = 1000
+  private restoreTimer: ReturnType<typeof setTimeout> | null = null
   private pingTimer: ReturnType<typeof setInterval> | null = null
   private foregroundProbe: ReturnType<typeof setTimeout> | null = null
   private lastMessage = 0
@@ -44,16 +45,28 @@ export class ClientTransport {
     this.opening = new Promise<void>((resolve, reject) => {
       const socket = new WebSocket(this.url)
       this.ws = socket
-      const timeout = setTimeout(() => socket.close(), 10000)
+      const timeout = setTimeout(() => {
+        // 弱网下 close() 之后浏览器可能很久都没有派发 close 事件。
+        // 主动结束这次握手，让调用方按原有退避策略重新连接。
+        if (socket === this.ws) {
+          this.ws = null
+          socket.close()
+        }
+        reject(new Error('连接超时'))
+      }, 10_000)
       socket.onopen = () => {
         clearTimeout(timeout)
         if (socket !== this.ws) return
         this.startPing()
-        this.reconnectDelay = 1000
         if (this._roomCode) {
           this.restoring = true
+          // WebSocket 握手和心跳成功仍可能收不到回座结果。等待快照单独计时。
+          this.restoreTimer = setTimeout(() => this.retrySeat(socket), 10_000)
           this.send({ type: 'join_room', roomCode: this._roomCode, playerName: this._playerName })
-        } else this.emitConnectionState('connected')
+        } else {
+          this.reconnectDelay = 1000
+          this.emitConnectionState('connected')
+        }
         resolve()
       }
       socket.onmessage = (event) => {
@@ -103,11 +116,21 @@ export class ClientTransport {
         storeSeatToken(msg.roomCode, this.token)
       }
       if (this.restoring && !(this.inGame && msg.type === 'room_joined')) {
+        this.cancelRestore()
         this.restoring = false
+        this.reconnectDelay = 1000
         this.emitConnectionState('connected')
       }
     } else if (msg.type === 'error' && (this.pendingRoom || this.restoring)) {
-      if (this.pendingRoom) storeSeatToken(this.pendingRoom, undefined)
+      // 只有服务器确认房间关闭或凭证到期，才丢弃它。重启期间的临时错误
+      // 不能触发 leave_room，否则服务恢复后玩家反而失去原座位。
+      const expired = msg.message === '房间不存在或已关闭' || msg.message === '房间不存在' ||
+        msg.message.startsWith('座位保留已到期')
+      if (this.pendingRoom && this.token && !expired && this.restoring && this.ws) {
+        this.retrySeat(this.ws)
+        return
+      }
+      if (this.pendingRoom && expired) storeSeatToken(this.pendingRoom, undefined)
       this.pendingRoom = undefined
       this.token = undefined
       // 加房成功但抢座失败时也要通知旧服离房，避免未就座的连接长期占用名额。
@@ -166,14 +189,7 @@ export class ClientTransport {
       if (this.foregroundProbe !== null) return
       this.foregroundProbe = setTimeout(() => {
         this.foregroundProbe = null
-        if (socket !== this.ws || !this._roomCode || this.intentionalClose || document.hidden) return
-        // 半开连接的 close 事件可能很晚才到。先隔离旧连接及其迟到消息，
-        // 保留座位凭证，沿用已有重连流程，收到牌局快照再解锁输入。
-        this.ws = null
-        this.stopPing()
-        socket.close()
-        this.emitConnectionState('reconnecting')
-        this.scheduleReconnect()
+        if (!document.hidden) this.retrySeat(socket)
       }, 2_000)
       this.send({ type: 'ping' })
     }
@@ -233,13 +249,32 @@ export class ClientTransport {
     this.lastMessage = Date.now()
     this.pingTimer = setInterval(() => {
       if (this.foregroundProbe !== null) return
-      if (Date.now() - this.lastMessage > 45000) this.ws?.close()
-      else this.send({ type: 'ping' })
+      if (Date.now() - this.lastMessage > 45000) {
+        if (this.ws && this._roomCode) this.retrySeat(this.ws)
+        else this.ws?.close()
+      } else this.send({ type: 'ping' })
     }, 20000)
+  }
+
+  private cancelRestore(): void {
+    if (this.restoreTimer !== null) clearTimeout(this.restoreTimer)
+    this.restoreTimer = null
+  }
+
+  private retrySeat(socket: WebSocket): void {
+    if (this.ws !== socket || !this._roomCode || this.intentionalClose) return
+    // 隔离原连接及迟到快照，只重发带凭证的回座请求，不重发玩家动作。
+    this.ws = null
+    this.stopPing()
+    socket.close()
+    if (this.restoring) this.reconnectDelay = Math.min(this.reconnectDelay * 2, 15000)
+    else this.emitConnectionState('reconnecting')
+    this.scheduleReconnect()
   }
 
   private stopPing(): void {
     this.cancelProbe()
+    this.cancelRestore()
     if (this.pingTimer) clearInterval(this.pingTimer)
     this.pingTimer = null
   }

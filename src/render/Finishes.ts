@@ -78,7 +78,7 @@ export function finishGuardians(model: THREE.Group) {
       mat.clearcoatRoughness = .237
       return
     }
-    if (!Object.hasOwn(detail, mat.name)) return
+    if (!Object.prototype.hasOwnProperty.call(detail, mat.name)) return
     const surface = mat.name as keyof typeof detail
     if (surface === 'Glaze') {
       mat.clearcoat = .257

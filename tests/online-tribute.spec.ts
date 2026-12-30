@@ -102,6 +102,32 @@ test('联机首出通知早于发牌末帧时能立刻用鼠标选牌并通过�
   expect(actions()[0]).toMatchObject({ type: 'player_action', action: { kind: 'play', seat, cardIds: [last.id] } })
 })
 
+test.describe('手机联机的首轮手牌', () => {
+  test.use({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true })
+  test('发牌迟滞且另一席先出时，自己也必须看到整手牌', async ({ page }, info) => {
+    const { send, actions } = await connect(page)
+    await page.evaluate(() => window.__PAUSE__!(true))
+    send({ ...fixture().complete, type: 'game_start' })
+    await expect(page.locator('#hud-turn')).toHaveText('发牌中…')
+    const read = () => page.evaluate(() => {
+      const state = window.__THREE_GAME_DIAGNOSTICS__!() as {
+        handDealing: boolean; layout: {hand: {valid:boolean}; handCard: {h: number}}
+      }
+      return { dealing: state.handDealing, visible: state.layout.hand.valid, height: state.layout.handCard.h }
+    })
+    expect(await read()).toMatchObject({dealing:true, visible:false})
+    send({ type: 'turn_notify', seat: 2, table: null })
+    await expect(page.locator('#hud-turn')).toContainText('白梅')
+    expect(await read()).toMatchObject({dealing:false, visible:true})
+    expect((await read()).height).toBeGreaterThan(45)
+    await expect(page.locator('#btn-hint')).toBeDisabled()
+    expect(actions()).toEqual([])
+    await page.evaluate(() => window.__PAUSE__!(false))
+    await page.waitForFunction(() => window.__READY__ === true)
+    await page.screenshot({path:info.outputPath('phone-nonleader.png')})
+  })
+})
+
 test('进贡方握有 26 张时等待，收齐后恢复首出权', async ({ page }) => {
   const { send, actions } = await connect(page, false, 2)
   const { prompt, offer, complete } = fixture(2)

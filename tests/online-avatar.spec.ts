@@ -37,4 +37,8 @@ test('联机建房单人开局：AI 座位显示机关兽形象', async ({ page 
   const a = await page.evaluate(() => (window as any).__THREE_GAME_DIAGNOSTICS__().avatars)
   expect(a.loaded).toBe(true)
   expect(a.visible).toBe(true)
+  const visible = await page.evaluate(() =>
+    (window as any).__THREE_GAME_DIAGNOSTICS__().layout.avatars.filter((box: {valid:boolean}|null) => box?.valid).length)
+  expect(visible).toBe(3)
+  await expect(page.locator('#hud .seat .role')).toHaveText(['', 'AI', 'AI', 'AI'])
 })

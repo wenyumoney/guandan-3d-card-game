@@ -88,6 +88,16 @@ describe('联机相对视角与服务端确认', () => {
     expect(hud.setControls).toHaveBeenLastCalledWith({canPlay:false, canPass:false, canHint:false})
   })
 
+  it('其他人先出也要在首轮通知时亮出手牌，不提前开放本家出牌', () => {
+    const { hand, hud, transport, play, receive } = sessionAt(1)
+    receive({ type: 'turn_notify', seat: 2, table: null })
+    expect(hand.finishDeal).toHaveBeenCalledOnce()
+    expect(hand.setPlayable).toHaveBeenLastCalledWith(new Set())
+    expect(hud.setControls).toHaveBeenLastCalledWith({ canPlay: false, canPass: false, canHint: false })
+    play()
+    expect(transport.send).not.toHaveBeenCalled()
+  })
+
   it('等待首出时不能抢先发牌，重复操作只发送一次，被拒不扣牌，广播确认才扣牌', () => {
     const { transport, hand, table, hud, avatars, audio, play, receive } = sessionAt(3)
     play()

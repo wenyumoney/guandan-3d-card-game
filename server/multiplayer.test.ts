@@ -402,7 +402,7 @@ describe('服务器保留座位与定时器', () => {
     expect((sync.hand as Card[]).length).toBeLessThan(27)
     expect(sync.currentTurn).not.toBe(seat)
     for (const s of SEATS) rooms.leaveRoom(code, ids[s], clients[s], true)
-    vi.advanceTimersByTime(89999)
+    vi.advanceTimersByTime(599_999)
     expect(ai).toHaveBeenCalledTimes(1)
     expect(rooms.getRoomInfo(code)?.players).toHaveLength(4)
     vi.advanceTimersByTime(1)

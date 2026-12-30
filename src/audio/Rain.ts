@@ -46,7 +46,8 @@ export class Rain {
     const gain = this.ctx.createGain()
     gain.gain.value = 0
     gain.gain.setTargetAtTime(volume, now, .26)
-    source.connect(gain).connect(this.master)
+    source.connect(gain)
+    gain.connect(this.master)
     this.current = {source, gain}
     source.onended = () => {
       source.disconnect()

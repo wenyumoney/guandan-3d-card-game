@@ -3,13 +3,20 @@ import assert from 'node:assert/strict'
 import { once, on } from 'node:events'
 import { WebSocket, WebSocketServer } from 'ws'
 import { attachGameServer } from '../server/socket'
+import { openRoomStore } from '../server/room-store'
+import { mkdtempSync } from 'node:fs'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
 import { SEATS } from '../src/core/deal'
 import { makeDeck, singlePower, type Card } from '../src/core/cards'
 import type { ClientMessage, PlayerAction, ServerMessage } from '../src/net/protocol'
 
 const rooms = 16
 const server = new WebSocketServer({host:'127.0.0.1',port:0,maxPayload:16384})
-const manager = attachGameServer(server)
+const store = process.argv.includes('--persistent')
+  ? openRoomStore(mkdtempSync(join(tmpdir(), 'guandan-many-')), 'public')
+  : undefined
+const manager = attachGameServer(server, store)
 const sockets = new Set<WebSocket>()
 const timeout = new AbortController()
 const stop = setTimeout(()=>timeout.abort(),45_000)
@@ -142,8 +149,9 @@ try {
   }))
   for(const code of finished) assert.equal(manager.getRoomInfo(code),null)
   assert.equal(reconnects,rooms*3)
+  if (store) assert.deepEqual(store.load(), [])
   latencies.sort((a,b)=>a-b)
-  console.log(JSON.stringify({rooms,players:rooms*4,actions:latencies.length,reconnects,
+  console.log(JSON.stringify({persistent:!!store,rooms,players:rooms*4,actions:latencies.length,reconnects,
     nextDeals:finished.length,removed:finished.length,localBroadcastP95ms:+latencies[Math.floor(.95*latencies.length)].toFixed(2)}))
 } finally {
   clearTimeout(stop)

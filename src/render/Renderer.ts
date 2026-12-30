@@ -44,6 +44,26 @@ function openGraphics() {
   return null
 }
 
+// 有的手机驱动提供并行编译扩展，完成标志却一直为 false。compileAsync
+// 的内部轮询无法取消，改为提交材质后限时检查，超时交由第一次绘制完成链接。
+async function warmMaterials(renderer: THREE.WebGLRenderer, camera: THREE.Camera,
+  root: THREE.Object3D, scene: THREE.Scene) {
+  const gl = renderer.getContext()
+  if (gl.isContextLost()) return
+  const info = renderer.info
+  renderer.compile(root, camera, scene)
+  const ext = gl.getExtension('KHR_parallel_shader_compile')
+  if (!ext || !info.programs) return
+  const programs = info.programs.slice()
+  const deadline = performance.now() + 900
+  while (performance.now() < deadline && renderer.info === info && !gl.isContextLost()) {
+    const busy = programs.some(p => p.program &&
+      !gl.getProgramParameter(p.program as WebGLProgram, ext.COMPLETION_STATUS_KHR))
+    if (!busy) break
+    await new Promise(resolve => setTimeout(resolve, 24))
+  }
+}
+
 /** 渲染器 + 可变透视相机、窗光、局部照明、环境反射与可分档投影。 */
 export function createRenderer(container: HTMLElement): RenderContext | null {
   const graphics = openGraphics()
@@ -61,8 +81,23 @@ export function createRenderer(container: HTMLElement): RenderContext | null {
   const updateRoom = createRoom(scene)
   const deck = welcomeDeck()
   scene.add(deck)
-  const environment = roomLight(renderer)
-  const illuminated = environment.then(light => { scene.environment = light.texture })
+  // 灯光贴图只负责反射，设备不能生成半浮点目标时仍有主灯、补光和环境灯。
+  const environment = roomLight(renderer).catch(() => {
+    console.warn('环境反射暂不可用，沿用牌桌灯光。')
+    return null
+  })
+  const illuminated = new Promise<void>(resolve => {
+    // 少数 WebView 取消请求后仍不结束解压流，迟到的灯光只更新场景。
+    const timer = setTimeout(resolve, 2600)
+    void environment.then(light => {
+      clearTimeout(timer)
+      if (light && !disposed) {
+        scene.environment = light.texture
+        invalidated = true
+      }
+      resolve()
+    })
+  })
   scene.environmentIntensity = .51
   // 远景仅在窗外。桌面、机关兽、木地板、茶具、灯笼与窗棂均为实时网格。
   const view = new THREE.TextureLoader().load(import.meta.env.BASE_URL + 'art/pavilion.webp', () => { invalidated = true })
@@ -154,13 +189,23 @@ export function createRenderer(container: HTMLElement): RenderContext | null {
   }
   onResize()
   window.addEventListener('resize', onResize)
+  // 手机地址栏、键盘和横竖屏切换可能先发 resize 再改变容器尺寸。
+  const observer = typeof ResizeObserver === 'function' ? new ResizeObserver(() => {
+    if (disposed || !container.clientWidth || !container.clientHeight) return
+    if (renderer.domElement.clientWidth === container.clientWidth &&
+        renderer.domElement.clientHeight === container.clientHeight) return
+    onResize()
+    renderer.domElement.dispatchEvent(new Event('resize'))
+  }) : undefined
+  observer?.observe(container)
   function restoreGraphics() {
     renderer.info.autoReset = false
     onResize()
     // DataTexture 有内存副本。旧浏览器用 GPU 生成的反射贴图需在图形恢复后重建。
     void environment.then(light => {
-      if (disposed || renderer.getContext().isContextLost()) return
-      scene.environment = light.restore()
+      if (!light || disposed || renderer.getContext().isContextLost()) return
+      try { scene.environment = light.restore() }
+      catch { scene.environment = null }
       invalidated = true
     })
   }
@@ -206,8 +251,9 @@ export function createRenderer(container: HTMLElement): RenderContext | null {
   }
 
   const tick = (now: number): void => {
-    // 完全被封面与大厅遮住时仅预热首帧，避免空耗手机电量。
-    if (warmed && mode === 'table' && (document.getElementById('menu') || document.getElementById('lobby'))) {
+    // 完全被封面与大厅遮住时仅预热首帧。图形恢复前不向已丢失的上下文提交绘制。
+    if (renderer.getContext().isContextLost() ||
+        (warmed && mode === 'table' && (document.getElementById('menu') || document.getElementById('lobby')))) {
       last = now
       raf = requestAnimationFrame(tick)
       return
@@ -247,7 +293,7 @@ export function createRenderer(container: HTMLElement): RenderContext | null {
     await illuminated
     if (disposed) return
     try {
-      await renderer.compileAsync(root, camera, scene)
+      await warmMaterials(renderer, camera, root, scene)
     } catch {
       // 驱动不支持预编译时仍可退回首次绘制。
       console.warn('该设备无法预编译场景，将在绘制时初始化材质。')
@@ -308,6 +354,7 @@ export function createRenderer(container: HTMLElement): RenderContext | null {
     dispose: () => {
       disposed = true
       cancelAnimationFrame(raf)
+      observer?.disconnect()
       window.removeEventListener('resize', onResize)
       renderer.domElement.removeEventListener('webglcontextrestored', restoreGraphics)
       container.removeEventListener('pointermove', follow)
@@ -315,7 +362,7 @@ export function createRenderer(container: HTMLElement): RenderContext | null {
         if (item instanceof THREE.InstancedMesh) item.dispose()
         if (item instanceof THREE.Mesh) { item.geometry.dispose(); item.material.dispose() }
       })
-      void environment.then(light => light.dispose())
+      void environment.then(light => light?.dispose())
       view.dispose()
       key.shadow.dispose()
       renderer.dispose()

@@ -209,6 +209,7 @@ export function createHandView(scene: THREE.Scene, camera: THREE.PerspectiveCame
     if (!dealing) layout(false)
   }
   window.addEventListener('resize', resize)
+  dom.addEventListener('resize', resize)
 
   function pickAt(position: THREE.Vector2): THREE.Mesh | null {
     raycaster.setFromCamera(position, camera)
@@ -529,6 +530,7 @@ export function createHandView(scene: THREE.Scene, camera: THREE.PerspectiveCame
     dispose() {
       dom.removeEventListener('pointermove', onMove)
       dom.removeEventListener('pointerdown', onDown)
+      dom.removeEventListener('resize', resize)
       window.removeEventListener('resize', resize)
       dom.removeEventListener('lostpointercapture', onUp)
       dom.removeEventListener('webglcontextlost', onUp)

@@ -1,7 +1,7 @@
 /** 房号和临时凭证只在当前标签页保留。入口没有手牌、昵称、玩家 ID 或凭证。 */
 const key = (code: string) => 'guandan-resume-' + code
 const lastTable = 'guandan.recentTable'
-const seatGraceMs = 90_000
+const seatGraceMs = 10 * 60_000
 
 export function readSeatToken(code: string): string | undefined {
   try { return sessionStorage.getItem(key(code)) ?? undefined } catch { return undefined }

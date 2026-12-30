@@ -395,6 +395,21 @@ export function createAvatarView(scene: THREE.Scene, prepare: (model: THREE.Grou
   }
   let ready = loadStandard()
 
+  // 打开页面时手机可能还在切网。首次坐上牌桌再给基础模型一次机会，
+  // 无需玩家进入鉴赏，也不等待模型才发牌。其他座位状态变化不重复请求。
+  let retriedOnEntry = false
+  function enterTable() {
+    group.visible = true
+    if (standard || retriedOnEntry) return
+    retriedOnEntry = true
+    const first = ready
+    void first.then(ok => {
+      if (ok || disposed || ready !== first || !standardFailed) return
+      ready = loadStandard()
+      if (highQuality) void loadDetail()
+    })
+  }
+
   // 鉴赏与高画质共用一组精细模型。等待时继续绘制基础版，迟到的响应服从当前选择。
   async function loadDetail() {
     if (loading || fine || disposed) return
@@ -473,9 +488,9 @@ export function createAvatarView(scene: THREE.Scene, prepare: (model: THREE.Grou
       }
     },
     origin: seat => players.find(p => p.seat === seat && p.root.visible && group.visible)?.origin(),
-    show: () => { group.visible = true },
+    show: enterTable,
     showAt: seats => {
-      group.visible = true
+      enterTable()
       aiSeats = seats
       for (const p of players) p.root.userData.ai = seats.includes(p.seat)
     },

@@ -30,9 +30,25 @@ function texture(key: string, w: number, h: number, paint: (g: Brush) => void, p
   return tex
 }
 
+// 部分 Android WebView 已支持 WebGL 2，但二维画布尚无 roundRect。
+// 牌面、徽记和牌背只使用正尺寸与单半径，沿相同圆弧绘制即可。
+function rounded(g: Brush, x: number, y: number, width: number, height: number, radius: number) {
+  if (typeof g.roundRect === 'function') {
+    g.roundRect(x, y, width, height, radius)
+    return
+  }
+  const right = x + width, bottom = y + height
+  g.moveTo(x + radius, y)
+  g.arcTo(right, y, right, bottom, radius)
+  g.arcTo(right, bottom, x, bottom, radius)
+  g.arcTo(x, bottom, x, y, radius)
+  g.arcTo(x, y, right, y, radius)
+  g.closePath()
+}
+
 function box(g: Brush, inset: number, radius: number) {
   g.beginPath()
-  g.roundRect(inset, inset, g.canvas.width - inset * 2, g.canvas.height - inset * 2, radius)
+  rounded(g, inset, inset, g.canvas.width - inset * 2, g.canvas.height - inset * 2, radius)
 }
 
 const pip = { S: '♠', H: '♥', D: '♦', C: '♣' }
@@ -131,7 +147,7 @@ export function cardFaceTexture(card: Card, badge?: string, layout: 'hand' | 'fu
       const declared = badge !== '级' && badge !== '配'
       g.fillStyle = wild ? '#b62229' : '#925407'
       g.beginPath()
-      g.roundRect(155, 8, 75, 81, 10)
+      rounded(g, 155, 8, 75, 81, 10)
       g.fill()
       g.fillStyle = '#fff7d7'
       g.font = 'bold 54px "Microsoft YaHei",sans-serif'
@@ -179,7 +195,7 @@ export function cardBackTexture(): THREE.CanvasTexture {
     for (const s of [0,5]) {
       g.lineWidth = s ? 1.2 : 3
       g.beginPath()
-      g.roundRect(-101+s,-157+s,202-2*s,314-2*s,9)
+      rounded(g, -101+s,-157+s,202-2*s,314-2*s,9)
       g.stroke()
     }
     function bead(x:number,y:number,r:number) {
@@ -270,7 +286,7 @@ export function tableFaceTexture(card: Card, declared?: string): THREE.CanvasTex
     face.addColorStop(1,declared ? '#fac462' : '#efe6d4')
     g.fillStyle = face
     g.beginPath()
-    g.roundRect(2.5,2.5,235,347,14)
+    rounded(g, 2.5,2.5,235,347,14)
     g.fill()
     g.strokeStyle = declared ? '#a5560d' : '#8c806f'
     g.lineWidth = declared ? 5 : 3.25
@@ -280,7 +296,7 @@ export function tableFaceTexture(card: Card, declared?: string): THREE.CanvasTex
     if (declared) {
       g.fillStyle = red
       g.beginPath()
-      g.roundRect(6,7,88,147,11)
+      rounded(g, 6,7,88,147,11)
       g.fill()
     }
     g.fillStyle = declared ? '#ffffef' : tint
@@ -361,7 +377,11 @@ export function guardianFootprint(): THREE.CanvasTexture {
 /** 椭圆台呢，中央保持素净，金线与竹叶仅绣在外沿。 */
 export function feltTexture(): THREE.CanvasTexture {
   const size = 1536
-  return texture('felt', size, size, g => {
+  // 手机横屏下桌面高度通常不到 800 个渲染像素。缩小最大一张画布，
+  // 给手牌留出纹理空间，仍按原坐标画金线，保持所有牌面分辨率。
+  const raster = matchMedia('(pointer: coarse) and (max-width: 960px)').matches ? 1024 : size
+  return texture('felt', raster, raster, g => {
+    g.scale(raster / size, raster / size)
     const n = size / 2
     g.translate(n,n)
     const grad = g.createRadialGradient(0,-100,30,0,0,n)
