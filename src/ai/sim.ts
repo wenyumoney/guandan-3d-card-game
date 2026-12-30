@@ -8,13 +8,14 @@ import {
   LEVEL_POWER, SMALL_JOKER_POWER, BIG_JOKER_POWER,
   type Card, type NormalRank, type Suit,
 } from '../core/cards'
-import { beats, isBomb, bombTier, type Combo, type ComboType } from '../core/combos'
+import { beats, getCombos, isBomb, bombTier, type Combo, type ComboType } from '../core/combos'
 import { generateMoves, generateBeating, type Move } from '../core/moves'
 import { play, pass, type RoundState } from '../core/round'
 import { SEATS, partnerOf, teamOf, type Seat } from '../core/deal'
 import { levelGain } from '../core/scoring'
 import { mulberry32, shuffleInPlace } from '../core/rng'
 import { type AIContext } from './ai'
+import { counterBomb, economicalMoves } from './tactics'
 
 export interface SimOptions {
   deadlineMs?: number // 决策总预算（默认 220ms，在 GameSession 700ms 出牌延时窗口内）
@@ -65,14 +66,14 @@ export function dealUnseen(ctx: AIContext, rng: () => number): Card[][] {
   return hands
 }
 
-// —— 候选剪枝：每型留最弱（兜底走法）+ 部分最强（炸弹留最弱最强，单/对留最强施压）——
+// —— 先排除不合时机的着法。每型保留最弱和部分最强，跟牌只保留够用的一炸。——
 const PRUNE_LIMIT = 8 // 总候选上限（压预算集中到少量候选，提升评估精度）
 const PRUNE_STRONG_TYPES = new Set<ComboType>(['single', 'pair', 'triple', 'bomb', 'straight_flush'])
 
 export function pruneCandidates(ctx: AIContext): (Move | null)[] {
-  let all = ctx.table
+  let all = economicalMoves(ctx, ctx.table
     ? generateBeating(ctx.hand, ctx.level, ctx.table)
-    : generateMoves(ctx.hand, ctx.level)
+    : generateMoves(ctx.hand, ctx.level))
   // 领牌不空炸：有别的非炸可领时，排除整炸/拆炸着法（MC 曾领炸/拆炸浪费炸弹）。
   // 全手依赖炸弹（clean 为空）才保留炸弹着法，否则无法领牌。
   if (!ctx.table) {
@@ -81,26 +82,9 @@ export function pruneCandidates(ctx: AIContext): (Move | null)[] {
     const clean = all.filter((m) => !isBomb(m.combo) && !m.cards.some((c) => bombIds.has(c.id)))
     if (clean.length > 0) all = clean
   }
-  // 跟牌候选约束：把明显亏的着法挡在候选之外（MC 噪声防线）
   if (ctx.table) {
-    const partnerLeads = ctx.leader === partnerOf(ctx.seat)
-    if (partnerLeads) {
-      if (ctx.table.rank >= 14) return [null] // 队友的牌已够大（≥A）→ 让队友走
-      all = all.filter((m) => !isBomb(m.combo) && m.combo.rank < 14) // 只许便宜顶，不动大牌/炸弹
-    } else {
-      // 对手领牌：炸弹仅在真实威胁时入候选（与启发式 decideHeuristic 的炸判断一致，防 MC 空炸）
-      const leaderCount = ctx.leader !== null ? ctx.handCounts[ctx.leader] : 99
-      const partnerCount = ctx.handCounts[partnerOf(ctx.seat)]
-      const tableRank = ctx.table ? ctx.table.rank : 0
-      const tableIsBomb = isBomb(ctx.table)
-      const nonBombsExist = all.some((m) => !isBomb(m.combo))
-      const bombOk =
-        leaderCount <= 1 || // 对手马上赢
-        (tableIsBomb && leaderCount <= 6) || // 对手炸且牌不多 → 反炸
-        (partnerCount <= 2 && partnerCount > 0 && tableRank >= 14) || // 保队友（即便有非炸可压）
-        (!nonBombsExist && tableRank >= 14 && (leaderCount <= 3 || (partnerCount <= 4 && partnerCount > 0))) // 无散张可压 + 大牌 + 对手近/队友少
-      if (!bombOk) all = all.filter((m) => !isBomb(m.combo))
-    }
+    const bomb = counterBomb(ctx, all, 'hard')
+    all = all.filter(m => !isBomb(m.combo) || m === bomb)
   }
   const groups = new Map<string, Move[]>()
   for (const m of all) {
@@ -192,6 +176,14 @@ const mkBomb = (g: Card[], level: NormalRank): Move =>
   ({ cards: g, combo: { type: 'bomb', rank: singlePower(g[0], level), length: g.length } })
 const mkJokerBomb = (g: Card[]): Move =>
   ({ cards: g, combo: { type: 'joker_bomb', rank: 1000, length: 4 } })
+// quickDecompose 只从无配散张中按升序抽取五连张，天然同花需按同花顺比较。
+const mkRun = (g: Card[]): Move => ({
+  cards: g.slice(),
+  combo: {
+    type: g.every((c) => c.suit === g[0].suit) ? 'straight_flush' : 'straight',
+    rank: straightValue(g[4]), length: 5,
+  },
+})
 
 /** rollout 领牌：终局抢跑（≤2 手先出强的）→ 结构优先 → 顺子 → 散张策略。恒有返回。 */
 function quickLead(s: RoundState, seat: Seat): Move {
@@ -209,8 +201,7 @@ function quickLead(s: RoundState, seat: Seat): Move {
       return { cards: t.slice(), combo: { type: 'triple', rank: powG(t), length: 3 } }
     }
     if (q.pairs.length > 0) return mkPair(q.pairs[q.pairs.length - 1], level)
-    if (q.straights.length > 0)
-      return { cards: q.straights[0].slice(), combo: { type: 'straight', rank: straightValue(q.straights[0][4]), length: 5 } }
+    if (q.straights.length > 0) return mkRun(q.straights[0])
     if (q.singles.length > 0) return single(q.singles[q.singles.length - 1], level)
     // 只剩炸弹/天王炸
     if (q.jokerBomb) return mkJokerBomb(q.jokerBomb)
@@ -244,10 +235,7 @@ function quickLead(s: RoundState, seat: Seat): Move {
     return { cards: t.slice(), combo: { type: 'triple', rank: powG(t), length: 3 } }
   }
   if (q.pairs.length > 0) return mkPair(q.pairs[0], level)
-  if (q.straights.length > 0) {
-    const st = q.straights[0]
-    return { cards: st.slice(), combo: { type: 'straight', rank: straightValue(st[4]), length: 5 } }
-  }
+  if (q.straights.length > 0) return mkRun(q.straights[0])
   if (q.singles.length > 0) {
     const oppClose = ([(seat + 1) % 4, (seat + 3) % 4] as Seat[])
       .some((o) => s.hands[o].length > 0 && s.hands[o].length <= 3)
@@ -272,8 +260,8 @@ function quickFollow(s: RoundState, seat: Seat): Move | null {
   const q = quickDecompose(s.hands[seat], level)
   const powC = (c: Card): number => singlePower(c, level)
   const powG = (g: Card[]): number => powC(g[0])
-  const leaderCount = s.hands[leaderSeat].length
-  const press = leaderCount <= 3
+  const leaderCount = s.hands[leaderSeat].length || s.hands[partnerOf(leaderSeat)].length
+  const press = leaderCount > 0 && leaderCount <= 3
 
   let ans: Move | null = null
   if (table.type === 'single') {
@@ -322,12 +310,12 @@ function quickFollow(s: RoundState, seat: Seat): Move | null {
   const nonBombLeft = nonBombMoveCount(q)
   const partnerLen2 = s.hands[partnerOf(seat)].length
   const worth = nonBombLeft <= 1 || // 非炸只有 ≤1 手 → 真快赢了
-    (leaderCount <= 1) || // 对手只剩 1 张，必须炸
-    (isBomb(table) && leaderCount <= 6) || // 对手出的炸弹，反炸
+    (leaderCount === 1) || // 对手只剩 1 张，必须炸
+    (isBomb(table) && leaderCount > 0 && leaderCount <= 6) || // 对手出的炸弹，反炸
     (!isBomb(table) && table.rank >= SMALL_JOKER_POWER) || // 王级无条件炸
     (partnerLen2 <= 4 && partnerLen2 > 0 && !isBomb(table) && table.rank >= 14) || // 保队友
     // 炸弹还多（≥2 个）且局势紧张才用；只剩 1 炸时更保守（对手 ≤1 才触发，已包含在上）
-    (q.bombs.length >= 2 && leaderCount <= 3 && table.rank >= 14)
+    (q.bombs.length >= 2 && press && table.rank >= 14)
   return worth ? bombMs[0] : null
 }
 
@@ -373,6 +361,8 @@ function rolloutOnce(ctx: AIContext, hands: Card[][], cand: Move | null): number
 
 const sameMove = (a: Move | null, b: Move | null): boolean => {
   if (a === null || b === null) return a === b
+  // 同一组带配牌可有不同声明，不能把不同牌型或点数当作同一着法。
+  if (a.combo.type !== b.combo.type || a.combo.rank !== b.combo.rank) return false
   if (a.cards.length !== b.cards.length) return false
   const ids = new Set(a.cards.map((c) => c.id))
   return b.cards.every((c) => ids.has(c.id))
@@ -382,6 +372,15 @@ const BASELINE_MARGIN = 0.3 // 每副想象牌局平均分需领先基准这么�
 
 /** hard 档决策：确定化蒙特卡洛评估候选；有基准时仅在 MC 明显更优时偏离基准。 */
 export function decideHard(ctx: AIContext, opts: SimOptions = {}): Move | null {
+  // 自由领出时能一手走完就直接走，防止剪枝或限时模拟将整炸拆成三张。
+  // 带配牌可能有多个解释，优先保留能压过其他解释的那一种。
+  if (ctx.table === null) {
+    const finishes = getCombos(ctx.hand, ctx.level)
+    if (finishes.length) {
+      const combo = finishes.reduce((best, c) => beats(c, best) ? c : best)
+      return { cards: ctx.hand.slice(), combo }
+    }
+  }
   const cands = pruneCandidates(ctx)
   if (cands.length === 0) return null // 领牌恒有着法，仅防御
   const hasBase = opts.baseline !== undefined

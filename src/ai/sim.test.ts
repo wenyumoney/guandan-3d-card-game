@@ -2,7 +2,7 @@ import { describe, it, expect } from 'vitest'
 import { remainingCards, dealUnseen, pruneCandidates, decideHard } from './sim'
 import { decideHeuristic, type AIContext } from './ai'
 import { mulberry32 } from '../core/rng'
-import { makeDeck, type Card } from '../core/cards'
+import { makeDeck, LEVEL_POWER, type Card } from '../core/cards'
 import { isBomb, type Combo } from '../core/combos'
 import { deal, type Seat } from '../core/deal'
 
@@ -53,6 +53,14 @@ describe('确定化 dealUnseen', () => {
 })
 
 describe('候选剪枝 pruneCandidates', () => {
+  it('双配收尾可跟对 A，天然同花顺领出不会当普通顺子', () => {
+    const pair = [C('H', '2'), C('H', '2')]
+    const follow = ctx({ hand: pair, table: { type: 'pair', rank: 14, length: 2 }, leader: 1 })
+    expect(pruneCandidates(follow)).toContainEqual({ cards: pair, combo: { type: 'pair', rank: LEVEL_POWER, length: 2 } })
+    const hand = (['A', '2', '3', '4', '5'] as const).map((r) => C('C', r))
+    const leads = pruneCandidates(ctx({ hand })).filter((m) => m?.cards.length === 5)
+    expect(leads).toEqual([{ cards: hand, combo: { type: 'straight_flush', rank: 5, length: 5 } }])
+  })
   it('跟牌：每型留最弱+最强并追加过牌', () => {
     const c = ctx({
       hand: [C('S', '8'), C('H', '8'), C('S', '9'), C('H', '9'), C('S', 'J'), C('H', 'J')],
@@ -67,6 +75,15 @@ describe('候选剪枝 pruneCandidates', () => {
 
 describe('decideHard 决策质量（固定 seed + 固定确定化数，带启发式基准=生产路径）', () => {
   const hard = (c: AIContext) => decideHard(c, { ...OPTS, baseline: decideHeuristic(c, 'hard') })
+
+  it('领牌可一手出完时无需采样，零时间预算也不会拆炸或把带配五炸降为三带对', () => {
+    const threes = [C('S', '9'), C('C', '9'), C('D', '9')]
+    for (const hand of [[...threes, C('H', '9')], [...threes, C('H', '2'), C('H', '2')]]) {
+      const c = ctx({ hand, handCounts: [hand.length, 12, 10, 12], rng: () => { throw new Error('不应采样') } })
+      const m = decideHard(c, { deadlineMs: 0, baseline: decideHeuristic(c, 'hard') })
+      expect(m).toEqual({ cards: hand, combo: { type: 'bomb', rank: 9, length: hand.length } })
+    }
+  })
 
   it('终局收尾：对手快出完时 对K+单3 领出 → 先出对K（喂单3必被跑光）', () => {
     const c = ctx({
@@ -89,10 +106,13 @@ describe('decideHard 决策质量（固定 seed + 固定确定化数，带启发
     expect(m).not.toBeNull()
     expect(isBomb(m!.combo)).toBe(false)
   })
-  it('固定 seed 决策可复现', () => {
+  it('固定 seed 决策可复现', { timeout: 30_000 }, () => {
+    // 保留同一组 24 副模拟；并发跑全套测试时两次模拟总耗时可能超过默认 5 秒。
     const mk = (): AIContext => ctx({ hand: deal(5).hands[0], rng: mulberry32(21) })
     const a = hard(mk())
     const b = hard(mk())
+    expect(a).not.toBeNull()
+    expect(a?.combo).toEqual(b?.combo)
     expect(a?.cards.map((x) => x.id)).toEqual(b?.cards.map((x) => x.id))
   })
   it('喂队友：队友 2 张时领小牌（小单/小对，不甩控制牌 K）', () => {

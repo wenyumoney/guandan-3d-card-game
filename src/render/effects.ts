@@ -1,123 +1,149 @@
 import * as THREE from 'three'
-import { Tweens, easeOutCubic, easeOutQuart } from './tween'
-
-// 炸弹分级特效（粒子爆发 + 光闪）与逢人配金色流光。屏震由 Renderer.shake 负责。
-
-const CENTER = new THREE.Vector3(0, 0.2, 0.3)
+import type { Seat } from '../core/deal'
+import { mulberry32 } from '../core/rng'
+import { playFootprint } from './Table'
+import { type Tweens, linear } from './tween'
 
 export interface Effects {
-  /** 炸弹分级特效：tier 4炸=4 … 天王炸=1000，越大越炸裂。 */
-  bomb(tier: number): void
-  /** 逢人配：红桃级牌打出的金色流光。 */
-  wild(): void
+  bomb(tier: number, seat?: Seat, count?: number): void
+  wild(seat?: Seat, count?: number): void
 }
 
-/** tier → 强度 0~1。 */
-function intensity(tier: number): number {
-  if (tier >= 1000) return 1
-  return Math.min(Math.max((tier - 3) / 6, 0.1), 0.95)
-}
+// 仅在呢面反光。轮廓从牌组边缘发出，深度测试保留牌头和已打出牌的可读性。
+const ripple = `
+  uniform float progress, strength, king;
+  uniform vec2 halfSize;
+  varying vec2 plane;
+  void main(){
+    vec2 d = abs(plane) - halfSize + .225;
+    float edge = length(max(d,0.)) + min(max(d.x,d.y),0.) - .225;
+    float front = (.53 + .91*strength) * (1.-pow(1.-progress,3.));
+    float q = edge-front;
+    float aa = max(fwidth(q),.012);
+    float band = 1.-smoothstep(.009,.015+aa,abs(q));
+    float bloom = exp(-6.*abs(q));
+    float echo = 1.-smoothstep(.006,.012+aa,abs(q + .141));
+    float fade = pow(max(0.,1.-progress),2.);
+    float pool = exp(-abs(edge)*3.) * (1.-smoothstep(0.,.42,progress));
+    float a = fade*(band*.6 + bloom*.39 + echo*(.08+strength*.39)) + .38*pool;
+    vec3 gold = mix(vec3(1.,.775,.31),vec3(1.,.349,.128),.39*strength + king*.3);
+    gl_FragColor = vec4(gold, min(a, .94));
+  }
+`
 
-export function createEffects(scene: THREE.Scene, tweens: Tweens): Effects {
-  function burst(count: number, reach: number, size: number, color: number, life: number, up: number): void {
-    const geo = new THREE.BufferGeometry()
-    const pos = new Float32Array(count * 3)
-    const dir: THREE.Vector3[] = []
-    for (let i = 0; i < count; i++) {
-      pos[i * 3] = CENTER.x
-      pos[i * 3 + 1] = CENTER.y
-      pos[i * 3 + 2] = CENTER.z
-      const a = Math.random() * Math.PI * 2
-      const el = (Math.random() * 0.6 + 0.15) * (Math.random() < 0.5 ? 1 : 0.5)
-      dir.push(new THREE.Vector3(Math.cos(a) * (1 - el), el * up, Math.sin(a) * (1 - el)).multiplyScalar(0.7 + Math.random() * 0.6))
+// 粒子保留真实世界坐标与重力，在相机空间展开微小的高光，避免方形亮点。
+const glints = `
+  attribute vec4 seed;
+  uniform float progress, strength, king, blessing;
+  uniform vec2 halfSize;
+  varying vec2 xy;
+  varying vec4 hue;
+  void main(){
+    float t = clamp((progress - seed.z*.108) / (.63 + .26*seed.w),0.,1.);
+    float a = seed.x + t * (seed.y-.5) * blessing;
+    vec2 dir = vec2(cos(a),sin(a));
+    vec2 foot = halfSize*dir/max(abs(dir.x),abs(dir.y));
+    float reach = (.48+seed.z*.9)*(.69+1.18*strength)*(1.-.64*blessing);
+    float slide = t*(2.-t);
+    vec2 xz = foot*(.71+.28*seed.w) + dir*reach*slide;
+    float h = .074 + t*(2.15+1.7*strength)*(.32+seed.y) - t*t*(3.37+.9*strength);
+    h = mix(h,.1 + t*(.4+seed.w*1.09),blessing);
+    vec4 view = modelViewMatrix*vec4(xz.x,h,xz.y,1.);
+    float size = (.049+.097*seed.w)*(.75+.44*strength);
+    vec2 p = position.xy;
+    float spin = seed.x+t*(1.5+seed.z*4.);
+    view.xy += p*size;
+    xy = mat2(cos(spin), -sin(spin), sin(spin), cos(spin))*p;
+    gl_Position = projectionMatrix*view;
+    float flicker = .67+.33*sin(t*17.+seed.z*12.);
+    float alpha = smoothstep(0.,.09,t)*(1.-smoothstep(.34,1.,t))*flicker;
+    vec3 colour = mix(vec3(1.,.51,.097),vec3(1.,.967,.724),seed.y);
+    if (king>.5 && seed.z<.39) colour = vec3(1.,.167,.042);
+    hue = vec4(colour,alpha);
+  }
+`
+const sparkle = `
+  varying vec2 xy;
+  varying vec4 hue;
+  void main(){
+    vec2 p = abs(xy);
+    float r = dot(p,p);
+    float core = 1.-smoothstep(.001,.083,r);
+    float ray = exp(-22.*min(p.x,p.y)) * (1.-smoothstep(.05,.81,r));
+    float glow = .26*exp(-4.1*r);
+    gl_FragColor = vec4(hue.rgb,hue.a*min(1.,.81*ray + glow + core));
+  }
+`
+
+/** 每个位置复用一对网格。没有临时点光源，出炸时无需重编所有房间的受光材质。 */
+export function createEffects(scene: THREE.Scene, tweens: Tweens, prepare?: (group: THREE.Group) => Promise<void>): Effects {
+  const reduced = matchMedia('(prefers-reduced-motion: reduce)')
+  const quad = new THREE.PlaneGeometry(2,2)
+  const seeds = new Float32Array(138 * 4)
+  const random = mulberry32(871531)
+  for (let i=0; i<seeds.length; i+=4) {
+    seeds.set([i*.599991 + random()*.13,random(),random(),random()],i)
+  }
+  const seed = new THREE.InstancedBufferAttribute(seeds,4)
+
+  function emitter(warm = false) {
+    const uniforms = {
+      progress: {value: 0}, strength: {value: 0}, king: {value: 0},
+      blessing: {value: 0}, halfSize: {value: new THREE.Vector2()},
     }
-    geo.setAttribute('position', new THREE.BufferAttribute(pos, 3))
-    const mat = new THREE.PointsMaterial({
-      color,
-      size,
-      transparent: true,
-      opacity: 1,
-      blending: THREE.AdditiveBlending,
-      depthWrite: false,
-      sizeAttenuation: true,
-    })
-    const points = new THREE.Points(geo, mat)
-    scene.add(points)
-    const attr = geo.getAttribute('position') as THREE.BufferAttribute
-    tweens.add(
-      life,
-      (t) => {
-        for (let i = 0; i < count; i++) {
-          const d = dir[i]
-          attr.setXYZ(
-            i,
-            CENTER.x + d.x * reach * t,
-            CENTER.y + d.y * reach * t - t * t * reach * 0.5, // 重力下坠
-            CENTER.z + d.z * reach * t,
-          )
+    const common = { uniforms, transparent:true, depthWrite:false, blending: THREE.AdditiveBlending }
+    const ring = new THREE.Mesh(quad, new THREE.ShaderMaterial({
+      ...common,
+      vertexShader: `
+        uniform vec2 halfSize;
+        varying vec2 plane;
+        void main(){
+          plane = position.xy * (halfSize+1.9);
+          gl_Position = projectionMatrix*modelViewMatrix*vec4(plane.x,.032,-plane.y,1.);
         }
-        attr.needsUpdate = true
-        mat.opacity = 1 - easeOutQuart(t)
-      },
-      {
-        ease: easeOutCubic,
-        onComplete: () => {
-          scene.remove(points)
-          geo.dispose()
-          mat.dispose()
-        },
-      },
-    )
-  }
-
-  function flash(color: number, power: number, life: number): void {
-    const light = new THREE.PointLight(color, power, 20, 2)
-    light.position.set(CENTER.x, 1.2, CENTER.z)
-    scene.add(light)
-    tweens.add(life, (t) => { light.intensity = power * (1 - t) }, {
-      ease: easeOutQuart,
-      onComplete: () => scene.remove(light),
-    })
-  }
-
-  return {
-    bomb(tier) {
-      const s = intensity(tier)
-      const count = Math.floor(60 + 260 * s)
-      const reach = 2 + 4.2 * s
-      const size = 0.09 + 0.11 * s
-      flash(0xffb060, 30 + 80 * s, 0.45 + 0.3 * s)
-      if (tier >= 1000) {
-        // 天王炸：多色叠加最炸裂
-        burst(count, reach, size * 1.2, 0xfff0c0, 1.1, 1.2)
-        burst(Math.floor(count * 0.8), reach * 1.15, size, 0xd94f4f, 1.2, 1.0)
-        burst(Math.floor(count * 0.7), reach * 0.9, size * 0.9, 0xc9a55c, 1.0, 1.5)
-        flash(0xff5030, 120, 0.7)
-      } else {
-        const color = s > 0.5 ? 0xff7a3a : 0xc9a55c
-        burst(count, reach, size, color, 0.9 + 0.4 * s, 1.0)
-        if (s > 0.4) burst(Math.floor(count * 0.5), reach * 0.8, size * 0.8, 0xfff0c0, 0.9, 1.3)
-      }
-    },
-    wild() {
-      // 金色上升流光 + 扩散环
-      burst(90, 2.2, 0.1, 0xe6cf95, 1.0, 2.4)
-      const ring = new THREE.Mesh(
-        new THREE.TorusGeometry(0.5, 0.03, 10, 60),
-        new THREE.MeshBasicMaterial({ color: 0xe6cf95, transparent: true, opacity: 0.9, blending: THREE.AdditiveBlending, depthWrite: false }),
-      )
-      ring.rotation.x = -Math.PI / 2
-      ring.position.set(CENTER.x, 0.1, CENTER.z)
-      scene.add(ring)
-      tweens.add(0.8, (t) => {
-        const sc = 0.5 + t * 3
-        ring.scale.set(sc, sc, sc)
-        ;(ring.material as THREE.MeshBasicMaterial).opacity = 0.9 * (1 - t)
-      }, {
-        ease: easeOutCubic,
-        onComplete: () => { scene.remove(ring); ring.geometry.dispose(); (ring.material as THREE.Material).dispose() },
+      `,
+      fragmentShader: ripple,
+    }))
+    const particles = new THREE.InstancedBufferGeometry()
+    particles.setAttribute('position',quad.getAttribute('position'))
+    particles.setIndex(quad.index)
+    particles.setAttribute('seed',seed)
+    const sparks = new THREE.Mesh(particles, new THREE.ShaderMaterial({
+      ...common, vertexShader: glints, fragmentShader: sparkle,
+    }))
+    ring.frustumCulled = sparks.frustumCulled = false
+    const group = new THREE.Group()
+    group.name = '落牌 · 金砂'
+    group.add(ring,sparks)
+    if (warm) void prepare?.(group)
+    let stop: (() => void) | undefined
+    return (tier: number, count: number, seat?: Seat) => {
+      stop?.()
+      const at = seat === undefined ? {x:0,z:.1,width:2.6,height:1.32} : playFootprint(seat,count)
+      group.position.set(at.x,0,at.z)
+      uniforms.halfSize.value.set(at.width*.5,at.height*.5)
+      const strength = tier ? Math.min((tier-3)/7,1) : .12
+      uniforms.strength.value = strength
+      uniforms.king.value = tier >= 1000 ? 1 : 0
+      uniforms.blessing.value = tier ? 0 : 1
+      uniforms.progress.value = 0
+      particles.instanceCount = tier ? Math.round(40+98*strength) : 28
+      if (!group.parent) scene.add(group)
+      stop = tweens.add(.79 + strength*.35, t => { uniforms.progress.value = t }, {
+        ease: linear, onComplete: () => group.removeFromParent(),
       })
-      flash(0xe6cf95, 18, 0.5)
-    },
+    }
+  }
+  const slots = new Map<number,ReturnType<typeof emitter>>()
+  if (prepare && !reduced.matches) slots.set(0, emitter(true))
+  function start(tier: number, seat: Seat | undefined, count: number) {
+    if (reduced.matches) return
+    const id = seat ?? -1
+    if (!slots.has(id)) slots.set(id,emitter())
+    slots.get(id)!(tier,count,seat)
+  }
+  return {
+    bomb(tier, seat, count = 5) { start(tier,seat,count) },
+    wild(seat, count = 1) { start(0,seat,count) },
   }
 }

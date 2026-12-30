@@ -1,11 +1,18 @@
+import { TransferQueue } from './TransferQueue'
 // 联机客户端游戏会话：接收服务端状态，发送玩家操作，驱动渲染。
 
-import { type Card, type NormalRank, LEVEL_POWER, SMALL_JOKER_POWER, BIG_JOKER_POWER } from '../core/cards'
-import { type Seat, teamOf } from '../core/deal'
-import { getCombos, beats, isBomb, bombTier, type Combo } from '../core/combos'
+import { OnlineReturn } from './OnlineReturn'
+import { presentPlay, presentTransfer } from './presentPlay'
+import { compareHints } from './hintOrder'
+import { resultForSeat, type RoundResult } from '../ui/Result'
+import { loadPrefs } from './prefs'
+import { comboKey, comboText } from '../ui/combination'
+import { type Card, type NormalRank } from '../core/cards'
+import { type Seat, SEATS, teamOf } from '../core/deal'
+import { getCombos, beats, isBomb, orderPlayedCards, getWildLabels, type Combo } from '../core/combos'
 import { generateMoves, generateBeating, playableCardIds, type Move } from '../core/moves'
 import { type ClientTransport } from '../net/ClientTransport'
-import type { ServerMessage, PlayerAction, SeatPlayer } from '../net/protocol'
+import type { ServerMessage, PlayerAction, SeatPlayer, TrickPlayExport, RoundDeal } from '../net/protocol'
 import { type TableView } from '../render/Table'
 import { type HandView } from '../render/HandView'
 import { type AvatarView } from '../render/AvatarView'
@@ -26,30 +33,6 @@ function cardFromId(id: string): Card {
   return { id, suit: parts[0] as Card['suit'], rank: parts[1] as Card['rank'] }
 }
 
-function rankName(r: number, level: NormalRank): string {
-  if (r === BIG_JOKER_POWER) return '大王'
-  if (r === SMALL_JOKER_POWER) return '小王'
-  if (r === LEVEL_POWER) return level
-  if (r === 14) return 'A'; if (r === 13) return 'K'; if (r === 12) return 'Q'; if (r === 11) return 'J'
-  return String(r)
-}
-
-function comboText(combo: Combo, level: NormalRank): string {
-  const rk = (r: number) => rankName(r, level)
-  switch (combo.type) {
-    case 'single': return rk(combo.rank)
-    case 'pair': return `对${rk(combo.rank)}`
-    case 'triple_pair': return '3带2'
-    case 'straight': { const bot = combo.rank - 4; return `${rk(bot)}-${rk(combo.rank)}顺` }
-    case 'tube': { const bot = combo.rank - 2; return `${rk(bot)}${rk(bot)}${rk(bot + 1)}${rk(bot + 1)}${rk(combo.rank)}${rk(combo.rank)}` }
-    case 'plate': { const bot = combo.rank - 1; return `${rk(bot)}${rk(bot)}${rk(bot)}${rk(combo.rank)}${rk(combo.rank)}${rk(combo.rank)}` }
-    case 'bomb': return `${rk(combo.rank)}炸`
-    case 'straight_flush': return `同花${rk(combo.rank)}`
-    case 'joker_bomb': return '天王炸'
-    default: return `${combo.type}${combo.rank}`
-  }
-}
-
 interface TrickEntry { seat: Seat; text: string; isLead: boolean }
 
 export interface OnlineSessionDeps {
@@ -67,56 +50,37 @@ export class OnlineSession {
   private deps: OnlineSessionDeps
   private localSeat!: Seat
   private level!: NormalRank
+  private levels!: [NormalRank, NormalRank]
   private hand: Card[] = []
   private handCounts: number[] = [27, 27, 27, 27]
   private table: Combo | null = null
-  private current: Seat = 0
+  private current: Seat | null = null
+  private pendingAction = false
+  private returning?: OnlineReturn
+  private readonly transfers = new TransferQueue()
+  private passTimer: ReturnType<typeof setTimeout> | null = null
   private finished: Seat[] = []
   private trickLog: TrickEntry[] = []
   private hintMoves: Move[] = []
   private hintIdx = -1
   private hintSig = ''
   private seatNames: string[] = [...SEAT_NAMES]
-  private aiSeats = new Set<Seat>() // 联机中由 AI 控制的座位（空座/断线接管）→ 显示机器人形象
+  private aiSeats = new Set<Seat>() // 联机中由 AI 控制的座位（空座/断线接管）
   private unsub: (() => void) | null = null
   private connUnsub: (() => void) | null = null
+  private stopKeyboard?: () => void
 
   constructor(transport: ClientTransport, deps: OnlineSessionDeps, msg: ServerMessage & ({ type: 'game_start' } | { type: 'game_sync' })) {
     this.transport = transport
     this.deps = deps
 
-    if (msg.type === 'game_sync') {
-      this.initFromSync(msg as ServerMessage & { type: 'game_sync' })
-    } else {
-      this.initFromStart(msg as ServerMessage & { type: 'game_start' })
-    }
-  }
-
-  private initCommon(msg: { localSeat: Seat; level: NormalRank; matchLevels: [NormalRank, NormalRank]; banker: 0 | 1; hand: Array<{ id: string; suit: string; rank: string }>; seatPlayers: (SeatPlayer | null)[] }): void {
-    this.localSeat = msg.localSeat
-    this.level = msg.level
-
-    for (let s = 0; s < 4; s++) {
-      const sp = msg.seatPlayers[s]
-      if (sp) this.seatNames[s] = sp.name
-    }
-
-    // AI 座位（seatPlayers 为 null 或空 playerId = 服务端 AI 空座/断线接管）→ 显示 3D 机器人形象，与单机模式同步
-    this.aiSeats = new Set<Seat>()
-    for (let s = 0; s < 4; s++) {
-      const sp = msg.seatPlayers[s]
-      if (!sp || !sp.playerId) this.aiSeats.add(s as Seat)
-    }
-    this.deps.avatars.showAt([...this.aiSeats])
-
-    this.hand = msg.hand.map((c) => ({ id: c.id, suit: c.suit as Card['suit'], rank: c.rank as Card['rank'] }))
-    this.deps.hand.setHand(this.hand, this.level, true)
-
-    this.deps.hud.setLevels(msg.matchLevels[0], msg.matchLevels[1], msg.banker)
-    this.deps.hud.setRoomCode(this.transport.roomCode ?? '')
-    this.deps.hud.message(`联机对战 · 你是 ${this.seatNames[this.localSeat]} (${SEAT_NAMES[this.localSeat]})`)
+    // 只注册一次事件。换副、重连时重新载入手牌和牌桌状态。
+    this.loadRound(msg)
 
     // 注册按钮回调
+    this.deps.hud.onReturnMode?.(manual => {
+      if (this.transport.connected) this.transport.send({ type: 'set_return_mode', manual })
+    })
     this.deps.hud.onPlay(() => this.humanPlay())
     this.deps.hud.onPass(() => this.humanPass())
     this.deps.hud.onHint(() => this.humanHint())
@@ -125,11 +89,20 @@ export class OnlineSession {
       this.deps.hud.message(`理牌：${mode}`)
     })
     this.deps.hud.onClear(() => this.deps.hand.clearSelection())
-    this.deps.hand.onSelectionChange(() => this.refreshControls())
+    this.deps.hand.onSelectionChange((_, gesture) => {
+      this.refreshControls()
+      if (gesture && (gesture === 'sort' || this.returning?.choosing || (this.current === this.localSeat && !this.pendingAction))) this.deps.audio.select(gesture)
+    })
 
     // 键盘快捷键
     const onKey = (e: KeyboardEvent): void => {
+      if (e.defaultPrevented || e.isComposing || e.repeat || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return
       if (e.target !== document.body && (e.target as HTMLElement).tagName !== 'CANVAS') return
+      if (this.returning) {
+        if (e.key === 'Enter') { e.preventDefault(); this.returning.submit() }
+        if (e.key === 'Escape') this.deps.hand.clearSelection()
+        return
+      }
       if (this.finished.includes(this.localSeat)) return
       if (this.current !== this.localSeat) return
       switch (e.key) {
@@ -140,69 +113,160 @@ export class OnlineSession {
       }
     }
     window.addEventListener('keydown', onKey)
+    this.stopKeyboard = () => window.removeEventListener('keydown', onKey)
 
     // 监听服务端消息
     this.unsub = this.transport.onMessage((m: ServerMessage) => this.handleServerMsg(m))
     // 监听连接状态变化
-    this.connUnsub = this.transport.onConnectionChange((state) => this.deps.hud.setConnectionState(state))
+    this.connUnsub = this.transport.onConnectionChange((state) => {
+      this.deps.hud.setConnectionState(state)
+      if (state === 'connected') return
+      this.clearTribute()
+      this.current = null
+      this.cancelPass()
+      this.pendingAction = false
+      this.deps.hud.setControls({ canPlay: false, canPass: false, canHint: false })
+      this.deps.hud.setTurn(state === 'reconnecting' ? '正在恢复座位…' : '连接已断开，请刷新后重新加入')
+    })
   }
 
-  private initFromStart(msg: ServerMessage & { type: 'game_start' }): void {
-    this.initCommon(msg)
+  /** 协议始终使用绝对座位。仅在显示边界将本机转为 0、下家转为 1。 */
+  private viewSeat(seat: Seat): Seat {
+    return ((seat - this.localSeat + 4) % 4) as Seat
+  }
 
-    for (let s = 0; s < 4; s++) {
-      const sp = msg.seatPlayers[s]
-      this.handCounts[s] = sp ? sp.cardCount : 27
+  private inViewOrder<T>(values: T[]): T[] {
+    return SEATS.map((s) => values[(s + this.localSeat) % 4])
+  }
+
+  private refreshSeats(seatPlayers: (SeatPlayer | null)[]): void {
+    this.aiSeats.clear()
+    for (const s of SEATS) {
+      const sp = seatPlayers[s]
+      if (!sp?.playerId) this.aiSeats.add(s)
+      this.seatNames[s] = sp?.name || SEAT_NAMES[this.viewSeat(s)]
     }
-    this.current = msg.localSeat // 初始轮次：服务端 tur_notify 会纠正，此处防止 delay 丢失
-    this.deps.hud.setCounts(this.handCounts, -1)
-    this.deps.hud.setTurn('等待…')
-    this.deps.hud.setControls({ canPlay: false, canPass: false, canHint: false })
-    this.deps.table.dealFlourish()
-    this.deps.audio.play()
+    this.refreshAvatars()
   }
 
-  private initFromSync(msg: ServerMessage & { type: 'game_sync' }): void {
-    this.initCommon(msg)
+  private refreshAvatars(): void {
+    this.deps.avatars.showAt([...this.aiSeats].map((s) => this.viewSeat(s)))
+    const names = SEATS.map((s) => this.aiSeats.has(s) ? null : this.seatNames[s])
+    this.deps.hud.setSeatNames(this.inViewOrder(names))
+  }
 
-    this.handCounts = [...msg.handCounts]
-    this.finished = [...msg.finished]
-    this.current = msg.currentTurn
-    this.table = msg.table
+  private displayLevels(levels: [NormalRank, NormalRank], banker: 0 | 1): void {
+    const us = teamOf(this.localSeat)
+    this.deps.hud.setLevels(levels[us], levels[1 - us], banker === us ? 0 : 1)
+  }
 
-    // 恢复桌面：重放当前墩的出牌历史
-    this.deps.table.clearAllPlays()
-    for (const tp of msg.trickPlays) {
-      const cards = tp.cardIds.map(cardFromId)
-      this.deps.table.showPlay(cards as Card[], tp.seat)
-      const text = comboText(tp.combo, this.level)
-      if (this.trickLog.length === 0) {
-        this.trickLog.push({ seat: tp.seat, text, isLead: true })
-      } else {
-        // 服务端 trickPlays 按顺序排列，只有第一条是领牌
-        this.trickLog.push({ seat: tp.seat, text, isLead: false })
+  private displayCounts(active: Seat | null): void {
+    this.deps.hud.setCounts(this.inViewOrder(this.handCounts), active === null ? -1 : this.viewSeat(active))
+  }
+
+  private showSyncedPlay(tp: TrickPlayExport): void {
+    const cards = orderPlayedCards(tp.cardIds.map(cardFromId), tp.combo, this.level)
+    const seat = this.viewSeat(tp.seat)
+    this.deps.table.showPlay(cards, seat, undefined, getWildLabels(cards, tp.combo, this.level))
+    this.trickLog.push({ seat, text: comboText(tp.combo, this.level), isLead: this.trickLog.length === 0 })
+  }
+
+  private cancelPass(): void {
+    if (this.passTimer !== null) clearTimeout(this.passTimer)
+    this.passTimer = null
+  }
+
+  private clearTribute(): void {
+    this.returning?.stop()
+    this.returning = undefined
+    this.transfers.clear()
+  }
+
+  private showTransfers(transfers: NonNullable<RoundDeal['tribute']>): void {
+    // 双贡分两路飞行，先贡再还。只用结算后公开的花色和点数，不提前得知对手的还牌。
+    const half = transfers.length / 2
+    const speed = loadPrefs().speed
+    transfers.forEach((transfer, i) => {
+      const from = this.viewSeat(transfer.from), to = this.viewSeat(transfer.to)
+      const card = { ...transfer.card, id: 'tribute-' + i } as Card
+      const wait = (75 + (i % half) * 74 + (i < half ? 0 : 395)) / speed
+      this.transfers.schedule(wait, () => presentTransfer(this.deps, from, to, card))
+    })
+  }
+
+  private loadRound(msg: Extract<ServerMessage, { type: 'game_start' | 'game_sync' | 'return_prompt' }>): void {
+    // 确认还贡后收到的是同一副牌。更新手牌和贡还动画，无须重复发牌。
+    const deal = msg.type === 'return_prompt' || (msg.type === 'game_start' && !this.returning)
+    this.cancelPass()
+    this.clearTribute()
+    this.deps.hud.setReturnMode?.(msg.manualReturn)
+    this.current = null
+    this.pendingAction = false
+    this.localSeat = msg.localSeat
+    this.level = msg.level
+    this.levels = msg.matchLevels
+    this.hand = msg.hand.map((c) => ({ id: c.id, suit: c.suit as Card['suit'], rank: c.rank as Card['rank'] }))
+    this.hintSig = ''
+    this.table = null
+    this.finished = []
+    this.trickLog = []
+    this.refreshSeats(msg.seatPlayers)
+    this.displayLevels(msg.matchLevels, msg.banker)
+    this.deps.hud.setRoomCode(this.transport.roomCode ?? '')
+    this.deps.hud.hideBanner()
+    this.deps.hud.setControls({ canPlay: false, canPass: false, canHint: false })
+    this.deps.table.clearAllPlays('round')
+    this.deps.hand.setHand(this.hand, this.level, deal)
+    this.handCounts = msg.type === 'game_sync' ? [...msg.handCounts] : msg.seatPlayers.map(sp => sp?.cardCount ?? 27)
+    if (deal) {
+      const progress = this.deps.table.dealFlourish()
+      this.deps.audio.deal(loadPrefs().speed, progress)
+    }
+    if (msg.type !== 'game_start' && msg.returnWindow) {
+      const offer = msg.returnWindow
+      const target = offer.to === undefined ? '' : SEAT_NAMES[this.viewSeat(offer.to)]
+      this.returning = new OnlineReturn(offer, this.localSeat, this.level, target, this.hand,
+        this.deps.hand, this.deps.hud, this.transport)
+      this.deps.hud.setTrickLog([])
+      this.displayCounts(this.returning.choosing ? this.localSeat : null)
+      return
+    }
+    if (msg.type === 'game_start') {
+      if (msg.tribute?.length) this.showTransfers(msg.tribute)
+      this.deps.hud.setTurn(deal ? '发牌中…' : '还贡完成')
+      this.deps.hud.message(msg.openingNotice ?? `联机对战 · ${this.seatNames[this.localSeat]}`)
+    } else if (msg.type === 'game_sync') {
+      this.finished = [...msg.finished]
+      this.current = msg.settling ? null : msg.currentTurn
+      this.table = msg.table
+      if (this.table) for (const tp of msg.trickPlays) this.showSyncedPlay(tp)
+      this.deps.hud.message('已恢复联机')
+      // 结算窗口内掉线也能看名次。恢复快照不再触发落牌、庆祝动作和胜负短乐句。
+      if (msg.settling && msg.settlement && msg.finished.length === 4) {
+        this.showResult(resultForSeat(msg.finished, this.seatNames, teamOf(this.localSeat),
+          msg.settlement.previous, msg.settlement.match, true))
+      }
+      if (this.current === this.localSeat) this.onMyTurn()
+      else {
+        this.deps.hand.setPlayable(new Set())
+        this.deps.hud.setTurn(this.current === null ? '本局结束，等待下一局'
+          : this.finished.includes(this.localSeat) ? '你已完成' : `${this.seatNames[this.current]} 思考中…`)
       }
     }
     this.deps.hud.setTrickLog(this.trickLog)
-    this.deps.hud.setCounts(this.handCounts, msg.currentTurn)
-    this.deps.hud.setControls({ canPlay: false, canPass: false, canHint: false })
+    this.displayCounts(this.current)
+  }
 
-    if (this.finished.includes(this.localSeat)) {
-      this.deps.hud.setTurn('你已完成')
-      this.deps.hud.setControls({ canPlay: false, canPass: false, canHint: false })
-    } else if (msg.currentTurn === this.localSeat) {
-      this.onMyTurn()
-    } else {
-      this.deps.hud.setTurn(`${this.seatNames[msg.currentTurn]} 思考中…`)
-      this.deps.hand.setPlayable(new Set())
-    }
-
-    this.deps.hud.message(`已恢复联机 · 你是 ${this.seatNames[this.localSeat]} (${SEAT_NAMES[this.localSeat]})`)
-    this.deps.audio.play()
+  private showResult(result: RoundResult): void {
+    this.deps.hud.showBanner(result, () => this.deps.hud.message('等待下一局…'))
   }
 
   destroy(): void {
+    this.clearTribute()
+    this.cancelPass()
+    this.current = null
     this.unsub?.()
+    this.stopKeyboard?.()
     this.connUnsub?.()
     this.transport.disconnect()
   }
@@ -210,32 +274,23 @@ export class OnlineSession {
   // ── 服务端消息处理 ──
   private handleServerMsg(msg: ServerMessage): void {
     switch (msg.type) {
-      case 'game_start': {
-        // 新一局开始（可能是第二局+）
-        this.level = msg.level
-        this.hand = msg.hand.map((c) => ({ id: c.id, suit: c.suit as Card['suit'], rank: c.rank as Card['rank'] }))
-        this.handCounts = msg.seatPlayers.map((sp) => sp ? sp.cardCount : 27)
-        this.localSeat = msg.localSeat
-        for (let s = 0; s < 4; s++) {
-          const sp = msg.seatPlayers[s]
-          if (sp) this.seatNames[s] = sp.name
-        }
-        this.table = null
-        this.current = msg.localSeat
-        this.finished = []
-        this.trickLog = []
-        this.deps.hand.setHand(this.hand, this.level, true)
-        this.deps.hud.setLevels(msg.matchLevels[0], msg.matchLevels[1], msg.banker)
-        this.deps.hud.setCounts(this.handCounts, -1)
-        this.deps.hud.setTrickLog([])
-        this.deps.hud.hideBanner()
-        this.deps.hud.setTurn('等待…')
-        this.deps.table.clearAllPlays()
-        this.deps.table.dealFlourish()
+      case 'return_mode':
+        this.deps.hud.setReturnMode?.(msg.manual)
+        this.deps.hud.message(msg.manual ? '本桌下次手选，20 秒未确认自动还贡' : '本桌下次自动还最小合法牌')
         break
-      }
+      case 'return_ack':
+        this.returning?.confirm(msg.offerId)
+        break
+      case 'return_prompt':
+      case 'game_start':
+      case 'game_sync':
+        this.loadRound(msg)
+        break
 
       case 'turn_notify': {
+        if (!SEATS.includes(msg.seat)) break // 兼容旧服在结算后发送的 -1
+        this.cancelPass()
+        this.pendingAction = false
         this.current = msg.seat
         this.table = msg.table
         if (msg.table === null) {
@@ -243,7 +298,7 @@ export class OnlineSession {
           this.trickLog = []
           this.deps.hud.setTrickLog([])
         }
-        this.deps.hud.setCounts(this.handCounts, msg.seat)
+        this.displayCounts(msg.seat)
         if (msg.seat === this.localSeat) {
           this.onMyTurn()
         } else {
@@ -259,89 +314,64 @@ export class OnlineSession {
         if (action.kind === 'play') {
           this.animatePlay(action)
         } else if (action.kind === 'pass') {
-          this.deps.audio.pass()
+          this.deps.audio.pass(this.viewSeat(action.seat))
           this.addLog(action.seat, '过', false)
           this.deps.hud.message(`${this.seatNames[action.seat]} 过`)
         }
-        // 更新手牌数
-        if (action.seat !== this.localSeat) {
-          if (action.kind === 'play') {
+        // 以服务端确认的动作扣牌，避免重复点击或校验不通过造成手牌数漂移。
+        if (action.kind === 'play') {
+          if (action.seat === this.localSeat) {
+            const ids = new Set(action.cardIds)
+            this.hand = this.hand.filter((c) => !ids.has(c.id))
+            this.handCounts[this.localSeat] = this.hand.length
+            this.deps.hand.setHand(this.hand, this.level)
+          } else {
             this.handCounts[action.seat] -= action.cardIds.length
           }
         }
-        this.deps.hud.setCounts(this.handCounts, this.current)
+        this.current = null
+        this.displayCounts(null)
         break
       }
 
       case 'round_end': {
+        this.cancelPass()
+        this.current = null
+        this.pendingAction = false
         this.finished = msg.finished
         this.deps.hud.setTurn('本局结束')
         this.deps.hud.setControls({ canPlay: false, canPass: false, canHint: false })
         this.deps.hand.setPlayable(new Set())
 
         const winT = teamOf(msg.finished[0])
-        const names = msg.finished.map((s) => this.seatNames[s]).join(' → ')
-        const won = msg.match.winner !== null
-        const html = `本局名次：${names}<br>${won ? '过A 胜利！' : ''}级数 你方 <b>${msg.match.levels[0]}</b> · 对方 <b>${msg.match.levels[1]}</b><br><span style="font-size:15px;color:#7a2230">${msg.tributePreview}</span>`
-
-        if (winT === teamOf(this.localSeat)) { this.deps.audio.win(); this.deps.effects.wild() }
-        else { this.deps.audio.lose() }
-
-        this.deps.hud.showBanner(html, () => {
-          // 等待服务端开始下一局
-          this.deps.hud.message('等待下一局…')
-        })
+        const us = teamOf(this.localSeat)
+        const result = resultForSeat(msg.finished, this.seatNames, us, this.levels[winT], msg.match, true)
+        if (result.win) {
+          this.deps.audio.win(result.over)
+          this.deps.avatars.react(2)
+        } else {
+          this.deps.audio.lose()
+          this.deps.avatars.react(1)
+          this.deps.avatars.react(3)
+        }
+        this.showResult(result)
         break
       }
 
       case 'error': {
+        this.returning?.reject()
+        if (this.pendingAction) {
+          this.pendingAction = false
+          this.refreshControls()
+        }
         this.deps.hud.message(`❌ ${msg.message}`)
-        break
-      }
-
-      case 'game_sync': {
-        // 游戏中重连：不重注册回调，仅同步状态
-        this.localSeat = msg.localSeat
-        this.level = msg.level
-        this.hand = msg.hand.map((c) => ({ id: c.id, suit: c.suit as Card['suit'], rank: c.rank as Card['rank'] }))
-        this.handCounts = [...msg.handCounts]
-        this.finished = [...msg.finished]
-        this.current = msg.currentTurn
-        this.table = msg.table
-        this.trickLog = []
-        for (let s = 0; s < 4; s++) {
-          const sp = msg.seatPlayers[s]
-          if (sp) this.seatNames[s] = sp.name
-        }
-        this.deps.hand.setHand(this.hand, this.level, true)
-        this.deps.hud.setLevels(msg.matchLevels[0], msg.matchLevels[1], msg.banker)
-        // 恢复桌面
-        this.deps.table.clearAllPlays()
-        for (const tp of msg.trickPlays) {
-          const cards = tp.cardIds.map(cardFromId)
-          this.deps.table.showPlay(cards as Card[], tp.seat)
-          this.trickLog.push({ seat: tp.seat, text: comboText(tp.combo, this.level), isLead: this.trickLog.length === 0 })
-        }
-        this.deps.hud.setTrickLog(this.trickLog)
-        this.deps.hud.setCounts(this.handCounts, msg.currentTurn)
-        if (this.finished.includes(this.localSeat)) {
-          this.deps.hud.setTurn('你已完成')
-          this.deps.hud.setControls({ canPlay: false, canPass: false, canHint: false })
-        } else if (this.current === this.localSeat) {
-          this.onMyTurn()
-        } else {
-          this.deps.hud.setTurn(`${this.seatNames[this.current]} 思考中…`)
-          this.deps.hand.setPlayable(new Set())
-          this.deps.hud.setControls({ canPlay: false, canPass: false, canHint: false })
-        }
-        this.deps.hud.message('已恢复联机')
         break
       }
 
       case 'player_disconnected': {
         this.aiSeats.add(msg.seat)
-        this.deps.avatars.showAt([...this.aiSeats])
-        this.deps.hud.message(`${msg.name} 已断线，AI 接管`)
+        this.refreshAvatars()
+        this.deps.hud.message(`${msg.name} 已离线`)
         break
       }
 
@@ -350,18 +380,22 @@ export class OnlineSession {
         const m = msg as ServerMessage & { type: 'room_joined' }
         if (m.isMidGame && m.availableSeats?.includes(this.localSeat)) {
           this.transport.send({ type: 'select_seat', seat: this.localSeat })
-        } else if (m.isMidGame) {
-          this.deps.hud.message('原座位已被占用，请刷新选择新座位')
+        } else {
+          this.transport.disconnect()
+          this.deps.hud.message(m.isMidGame ? '原座位已被占用，请刷新选择新座位' : '原牌局已结束，请刷新后重新加入')
         }
         break
       }
 
       case 'room_update': {
-        // 中途加入/重连/换座：seats 中 null=AI 座 → 重新同步机器人形象
-        const seats = (msg as { type: 'room_update'; seats: (string | null)[] }).seats
-        this.aiSeats = new Set<Seat>()
-        seats.forEach((pid, idx) => { if (pid === null) this.aiSeats.add(idx as Seat) })
-        this.deps.avatars.showAt([...this.aiSeats])
+        // 即使坐满后断线再连，也要同步其他三家的昵称与托管状态。
+        this.refreshSeats(msg.seats.map((id, seat) => {
+          const p = msg.players.find(player => player.id === id)
+          return p ? { playerId: p.offline ? '' : p.id, name: p.name, cardCount: this.handCounts[seat] } : null
+        }))
+        if (this.current !== null && this.current !== this.localSeat && !this.finished.includes(this.localSeat)) {
+          this.deps.hud.setTurn(`${this.seatNames[this.current]} 思考中…`)
+        }
         break
       }
 
@@ -372,6 +406,8 @@ export class OnlineSession {
 
   // ── 我的回合 ──
   private onMyTurn(): void {
+    // 服端发牌等待时间不随本机动画速度变化。开放输入前保证整手牌都可命中。
+    this.deps.hand.finishDeal()
     this.deps.hud.setTurn('轮到你')
     const ids = this.playableIds()
     this.deps.hand.setPlayable(ids)
@@ -380,11 +416,12 @@ export class OnlineSession {
     // 跟牌时无牌可出 → 自动过
     if (this.table !== null && ids !== null && ids.size === 0) {
       this.deps.hud.message('无牌可出，自动过')
-      setTimeout(() => this.autoPass(), 500)
+      this.passTimer = setTimeout(() => this.humanPass(), 500)
     }
   }
 
   private humanPlay(): void {
+    if (this.returning) { this.returning.submit(); return }
     if (this.current !== this.localSeat) return
     if (this.finished.includes(this.localSeat)) return
     const sel = this.deps.hand.getSelected()
@@ -392,36 +429,22 @@ export class OnlineSession {
     const combo = this.pickCombo(sel)
     if (!combo) { this.deps.hud.message('这手牌不成型，或压不过桌面'); return }
 
-    // 发送到服务端，等待广播回来再动画
-    this.transport.send({
-      type: 'player_action',
-      action: { kind: 'play', seat: this.localSeat, cardIds: sel.map((c) => c.id), combo },
-    })
-
-    // 乐观更新：从手牌移除
-    const selIds = new Set(sel.map((c) => c.id))
-    this.hand = this.hand.filter((c) => !selIds.has(c.id))
-    this.handCounts[this.localSeat] = this.hand.length
-    this.deps.hand.setHand(this.hand, this.level)
-    this.deps.hand.clearSelection()
+    this.sendAction({ kind: 'play', seat: this.localSeat, cardIds: sel.map((c) => c.id), combo })
   }
 
   private humanPass(): void {
     if (this.current !== this.localSeat) return
     if (this.finished.includes(this.localSeat)) return
     if (this.table === null) { this.deps.hud.message('领牌不能过'); return }
-    this.transport.send({
-      type: 'player_action',
-      action: { kind: 'pass', seat: this.localSeat },
-    })
+    this.sendAction({ kind: 'pass', seat: this.localSeat })
   }
 
-  private autoPass(): void {
-    if (this.current !== this.localSeat) return
-    this.transport.send({
-      type: 'player_action',
-      action: { kind: 'pass', seat: this.localSeat },
-    })
+  private sendAction(action: PlayerAction): void {
+    if (this.pendingAction || !this.transport.connected) return
+    this.cancelPass()
+    this.pendingAction = true
+    this.deps.hud.setControls({ canPlay: false, canPass: false, canHint: false })
+    this.transport.send({ type: 'player_action', action })
   }
 
   // ── 提示 ──
@@ -436,15 +459,14 @@ export class OnlineSession {
       this.deps.hud.message('无可出，建议过牌')
       return
     }
-    const sig = `${this.hand.length}|${this.table ? `${this.table.type}${this.table.rank}` : 'lead'}`
+    const sig = `${this.hand.map(c => c.id).join()}|${this.table ? comboKey(this.table) : 'lead'}`
     if (sig !== this.hintSig) {
-      this.hintMoves = [...moves].sort(
-        (a, b) => Number(isBomb(a.combo)) - Number(isBomb(b.combo)) || a.combo.rank - b.combo.rank || a.combo.length - b.combo.length,
-      )
+      this.hintMoves = [...moves].sort(compareHints)
       this.hintSig = sig; this.hintIdx = -1
     }
     this.hintIdx = (this.hintIdx + 1) % this.hintMoves.length
     const mv = this.hintMoves[this.hintIdx]
+    this.deps.hud.preferCombo(comboKey(mv.combo))
     this.deps.hand.select(mv.cards.map((c) => c.id))
     this.deps.hud.message(`提示 ${this.hintIdx + 1}/${this.hintMoves.length}`)
   }
@@ -453,33 +475,25 @@ export class OnlineSession {
   private animatePlay(action: PlayerAction & { kind: 'play' }): void {
     const isLead = this.table === null
     if (isLead) this.deps.table.clearAllPlays()
-    const cards = action.cardIds.map(cardFromId)
-
-    this.deps.table.showPlay(cards as Card[], action.seat, () => {
-      if (isBomb(action.combo)) {
-        const tier = bombTier(action.combo)
-        const s = tier >= 1000 ? 1 : Math.min((tier - 3) / 6, 1)
-        this.deps.effects.bomb(tier)
-        this.deps.render.shake(0.07 + 0.22 * s, 0.35 + 0.35 * s)
-        this.deps.audio.bomb(tier)
-      }
-    })
-    this.deps.audio.play()
+    presentPlay(this.deps, action.cardIds.map(cardFromId), action.combo, this.level, this.viewSeat(action.seat))
     this.addLog(action.seat, comboText(action.combo, this.level), isLead)
     this.deps.hud.message(`${this.seatNames[action.seat]} 出牌`)
   }
 
   private addLog(seat: Seat, text: string, isLead: boolean): void {
-    this.trickLog.push({ seat, text, isLead })
+    this.trickLog.push({ seat: this.viewSeat(seat), text, isLead })
     this.deps.hud.setTrickLog(this.trickLog)
   }
 
   // ── 工具 ──
   private pickCombo(sel: Card[]): Combo | null {
     const legal = getCombos(sel, this.level).filter((c) => this.table === null || beats(c, this.table))
-    if (legal.length === 0) return null
     legal.sort((a, b) => Number(isBomb(a)) - Number(isBomb(b)) || a.rank - b.rank)
-    return legal[0]
+    const choice = this.deps.hud.chooseCombo(
+      sel.map(c => c.id).sort().join('|'),
+      legal.map(c => ({ key: comboKey(c), text: comboText(c, this.level) })),
+    )
+    return legal.find(c => comboKey(c) === choice) ?? null
   }
 
   private playableIds(): Set<string> | null {
@@ -488,7 +502,8 @@ export class OnlineSession {
   }
 
   private refreshControls(): void {
-    if (this.current !== this.localSeat) return
+    if (this.returning) { this.returning.refresh(); return }
+    if (this.pendingAction || this.current !== this.localSeat) return
     if (this.finished.includes(this.localSeat)) return
     const sel = this.deps.hand.getSelected()
     this.deps.hud.setControls({

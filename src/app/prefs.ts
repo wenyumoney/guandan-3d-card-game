@@ -1,6 +1,7 @@
 // ── 本地持久化：偏好设置 + 战绩统计（localStorage；不可用/损坏时静默回退默认值）──
 
 import { type Difficulty } from '../ai/ai'
+import { tracks, type MusicTrack } from '../audio/tracks'
 import { type Quality } from '../render/Renderer'
 
 export interface Prefs {
@@ -8,6 +9,10 @@ export interface Prefs {
   quality?: Quality // 缺省跟随 Renderer 自身默认
   muted: boolean
   volume: number // 0~1
+  fxVolume?: number // 相对主音量，0 时关闭牌局与角色的拟音
+  rainVolume?: number // 窗外雨景与自然声，0 表示晴夜
+  musicTrack?: MusicTrack
+  musicVolume?: number // 相对主音量，旧存档没有此字段，0 表示只保留音效
   speed: number // 动画/节奏速度倍率（0.7 慢 / 1 正常 / 1.5 快）
 }
 
@@ -24,6 +29,8 @@ const STATS_KEY = 'guandan.stats'
 const HELP_KEY = 'guandan.seenHelp'
 
 export const DEFAULT_PREFS: Prefs = { difficulty: 'normal', muted: false, volume: 1, speed: 1 }
+export const DEFAULT_MUSIC_VOLUME = 0.45
+export const DEFAULT_FX_VOLUME = 0.72
 export const DEFAULT_STATS: Stats = { matches: 0, matchWins: 0, rounds: 0, roundWins: 0, doubles: 0 }
 
 function storage(): Storage | null {
@@ -52,12 +59,29 @@ function save(key: string, value: unknown): void {
   }
 }
 
+/** 存储值可能来自旧版本或部分损坏。逐项接受有效设置，保留其余项的原值。 */
+function mergePrefs(base: Prefs, values: Partial<Prefs>): Prefs {
+  const next = { ...base }
+  const { difficulty, quality, muted, musicTrack, speed } = values
+  if (difficulty === 'easy' || difficulty === 'normal' || difficulty === 'hard') next.difficulty = difficulty
+  if (quality === 'low' || quality === 'medium' || quality === 'high') next.quality = quality
+  // 速度为零会导致发牌补间永远无法完成。
+  if (speed === 0.7 || speed === 1 || speed === 1.5) next.speed = speed
+  if (typeof muted === 'boolean') next.muted = muted
+  if (typeof musicTrack === 'string' && Object.hasOwn(tracks, musicTrack)) next.musicTrack = musicTrack
+  for (const key of ['volume', 'musicVolume', 'fxVolume', 'rainVolume'] as const) {
+    const level = values[key]
+    if (typeof level === 'number' && level >= 0 && level <= 1) next[key] = level
+  }
+  return next
+}
+
 export function loadPrefs(): Prefs {
-  return load(PREFS_KEY, DEFAULT_PREFS)
+  return mergePrefs(DEFAULT_PREFS, load(PREFS_KEY, DEFAULT_PREFS))
 }
 
 export function savePrefs(patch: Partial<Prefs>): Prefs {
-  const next = { ...loadPrefs(), ...patch }
+  const next = mergePrefs(loadPrefs(), patch)
   save(PREFS_KEY, next)
   return next
 }

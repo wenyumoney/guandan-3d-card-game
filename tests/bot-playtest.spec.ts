@@ -5,7 +5,7 @@
  *
  * 运行：npx playwright test tests/bot-playtest.spec.ts
  *
- * 注意：headless WebGL 为 SwiftShader 软件渲染，帧率低（非性能证据），
+ * 注意：headless WebGL 使用的渲染设备随环境变化，
  * 仅验证功能性——canvas 非空、回合推进、结算可达。
  */
 import { test, expect } from '@playwright/test'
@@ -20,6 +20,7 @@ async function waitReady(page: import('@playwright/test').Page) {
   if (await helpClose.isVisible().catch(() => false)) {
     await helpClose.click()
   }
+  await page.evaluate(seed => (window as any).__THREE_GAME_TEST_HOOKS__.seed(seed), SEED)
   await page.locator('.menu-start').click()
   // 等发牌动画 + AI 思考完毕 → 轮到人类
   await page.waitForTimeout(4_000)
@@ -131,6 +132,12 @@ test('bot 完整对局：从发牌到结算零报错', async ({ page }) => {
   expect(final).not.toBeNull()
   expect(final.state.over).toBe(true)
   expect(final.state.finished.length).toBe(4)
+  await expect(page.locator('#hud-banner')).toContainText('本局名次')
+  await expect(page.locator('#result-heading')).toHaveText(final.state.finished[0] % 2 ? '对方获胜' : '你方获胜')
+  await expect(page.locator('#btn-replay')).toHaveText('下一副')
+  await page.locator('#btn-replay').click()
+  await expect(page.locator('#hud-banner')).toBeHidden()
+  await expect.poll(async () => (await diag(page))?.state.over).toBe(false)
 
   // 零报错
   expect(errors.filter((e) => !e.includes('favicon'))).toEqual([])
@@ -220,3 +227,36 @@ test('难度切换 + 静音/画质开关有效', async ({ page }) => {
 
   expect(errors.filter((e) => !e.includes('favicon'))).toEqual([])
 })
+
+// 同一组洗牌可在真实菜单开局复现。旧策略两次都为了保留小牌结构而直接用了王。
+for (const { seed, touch, open, reply, cover } of [
+  { seed: 5, touch: false, open: '4', reply: '5', cover: '6' },
+  { seed: 32, touch: true, open: '5', reply: '6', cover: '7' },
+]) {
+  test.describe(touch ? '手机横屏' : '桌面鼠标', () => {
+    test.use({ viewport: touch ? { width: 844, height: 390 } : { width: 1280, height: 720 },
+      hasTouch: touch, isMobile: touch })
+
+    test(`普通队友用 ${cover} 接 ${reply}，前期保留王`, async ({ page }) => {
+      const errors: string[] = []
+      page.on('pageerror', e => errors.push(e.message))
+      const press = (s: string) => touch ? page.locator(s).tap() : page.locator(s).click()
+      await page.goto('/')
+      await page.locator('.menu-start').waitFor()
+      await page.evaluate(n => (window as any).__THREE_GAME_TEST_HOOKS__.seed(n), seed)
+      await press('.menu-start')
+      await expect(page.locator('#btn-hint')).toBeEnabled()
+      const start = await diag(page)
+      expect(start.state.difficulty).toBe('normal')
+      const card = start.layout.hitPoints.find((point: { rank: string }) => point.rank === open)
+      if (touch) await page.touchscreen.tap(card.x, card.y)
+      else await page.mouse.click(card.x, card.y)
+      await press('#btn-play')
+      const entries = page.locator('.tlog-entry')
+      await expect(entries.nth(1)).toHaveText('下家 ' + reply)
+      await expect(entries.nth(2)).toHaveText('队友 ' + cover)
+      expect((await diag(page)).state.counts[2]).toBe(26)
+      expect(errors).toEqual([])
+    })
+  })
+}

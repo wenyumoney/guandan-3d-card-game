@@ -8,3 +8,12 @@ deploy-*.tar.gz
 docs/shots/
 deploy.tar.gz
 docs/demo/
+
+# 本地部署/测量临时产物（配置快照、探针截图、线上文件比对）
+.deploy/
+
+# Blender 和音频处理脚本的本地字节码
+__pycache__/
+
+# 本地操作记录会包含工作站路径和服务器信息
+/.claude/

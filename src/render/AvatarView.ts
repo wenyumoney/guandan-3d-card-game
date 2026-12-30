@@ -1,280 +1,521 @@
 import * as THREE from 'three'
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
-import { clone as cloneSkeleton } from 'three/addons/utils/SkeletonUtils.js'
-import { SEAT_POS } from './Table'
 import type { Seat } from '../core/deal'
+import { playFootprint, SEAT_POS } from './Table'
+import { makePlinth } from './Joinery'
+import { finishGuardians } from './Finishes'
+import { cardBackTexture, guardianFootprint } from './textures'
+import { CARD_H, CARD_W, stock } from './CardMesh'
 
-/** AI 对手的座位（1=下家 2=队友 3=上家），人类座 0 不显示。 */
-const AI_SEATS: Seat[] = [1, 2, 3]
-/** 三座位主色：金 / 青 / 红（贴合国风），只改机器人「Main」材质，灰黑关节保留。 */
-const SEAT_COLORS = [0xd9a441, 0x3f9d7e, 0xc25a45]
-/** 站姿目标身高（世界单位；屏幕测量：1.6 高=20%vh→2.4 高=30%vh） */
-const TARGET_HEIGHT = 2.4
-/** 站立半径：沿座位方向推到绒面边缘内侧（桌面出牌区 <2，铭牌 3.06，绒面 4.7） */
-const AVATAR_RADIUS = 4.0
-/** 基准循环动画（3.3s 连续待机） */
-const BASE_ANIM = 'Idle'
-/** 随机手势：挥手 / 点头 / 竖大拇指（Dance 太长、No 是摇头，略过） */
-const GESTURES = ['Wave', 'Yes', 'ThumbsUp'] as const
-/** 亚光处理的目标粗糙度：原模型是高光塑料感，和红金国风桌面不搭，压成漆器/陶俑质感 */
-const MATTE_ROUGHNESS = 0.82
-
-/** 接触阴影：径向渐变贴图，让形象"踩"在绒面上而不是浮着。 */
-function makeShadowTexture(): THREE.CanvasTexture {
-  const c = document.createElement('canvas')
-  c.width = c.height = 128
-  const g = c.getContext('2d')!
-  const grd = g.createRadialGradient(64, 64, 4, 64, 64, 62)
-  grd.addColorStop(0, 'rgba(0,0,0,0.78)')
-  grd.addColorStop(0.34, 'rgba(0,0,0,0.5)')
-  grd.addColorStop(0.62, 'rgba(0,0,0,0.18)')
-  grd.addColorStop(1, 'rgba(0,0,0,0)')
-  g.fillStyle = grd
-  g.fillRect(0, 0, 128, 128)
-  const t = new THREE.CanvasTexture(c)
-  t.colorSpace = THREE.SRGBColorSpace
-  return t
-}
+export type Guardian = 1 | 2 | 3
 
 export interface AvatarView {
-  /** 显示三个 AI 座位的形象（本地人机对局时调用）。 */
+  readonly ready: Promise<boolean>
+  setHighQuality(enabled: boolean): void
+  cover(enabled: boolean): void
+  pick(ray: THREE.Raycaster): Guardian | undefined
+  exhibit(seat: Guardian | null): void
+  holdFan(visible: boolean): void
+  rotate(delta: number, velocity?: number): void
+  react(seat?: Seat): void
+  watchPlay(seat: Seat, count: number, tier: number): void
+  passCard(from: Seat, to: Seat): void
+  origin(seat: Seat): THREE.Vector3 | undefined
   show(): void
-  /** 隐藏全部（联机对局真人坐位时调用）。 */
   hide(): void
-  /** 只显示指定 AI 座位的形象（联机模式：AI 空座/断线接管座显示，真人座不显示）。 */
-  showAt(seats: Seat[]): void
+  /** 每个远端玩家均有角色，控制方式另在座位名牌标识。 */
+  showAt(aiSeats: Seat[]): void
+  setTurn(seat: number, counts: number[]): void
   isVisible(): boolean
-  /** GLB 是否已加载完成（异步）。 */
   isLoaded(): boolean
-  /** 形象组（调试/测量用）。 */
+  detailState(): { detailedReady: boolean; usingDetail: boolean }
   getGroup(): THREE.Group
-  update(dt: number): void
+  getInstances(): THREE.Object3D[]
+  update(dt: number, speed?: number): void
   dispose(): void
 }
 
-/**
- * 手臂自然姿势矫正：RobotExpressive 绑定姿势里两手都在身体正前方中轴（掌心朝后），
- * 且 Idle 动画不动手臂 → 手被冻结在身前，像"牌桌上反向手"。这里旋转肩骨，让臂链
- * 从"水平朝身体中心"转到"自然下垂到身体侧下方"。因为 Idle 无手臂轨迹，矫正不被覆盖。
- */
-function reposeArms(root: THREE.Object3D): void {
-  root.updateWorldMatrix(true, true)
-  const q = new THREE.Quaternion()
-  // 模型自身左右轴（世界方向）：L 手朝 +localX（模型左），R 手朝 -localX（模型右）
-  const localX = new THREE.Vector3(1, 0, 0).applyQuaternion(root.getWorldQuaternion(new THREE.Quaternion()))
-  const shPos = new THREE.Vector3()
-  const hPos = new THREE.Vector3()
-  const desired = new THREE.Vector3()
-  const dCur = new THREE.Vector3()
-  const dDes = new THREE.Vector3()
-  const sides = { L: 1, R: -1 } as const
-  for (const side of ['L', 'R'] as const) {
-    // 运行时骨名无点号：ShoulderL / Middle1L（手由 Palm/Middle 手指骨驱动）
-    const sh = root.getObjectByName(`Shoulder${side}`) as THREE.Bone | null
-    const hand = root.getObjectByName(`Middle1${side}`) as THREE.Bone | null
-    if (!sh || !hand) continue
-    sh.getWorldPosition(shPos)
-    hand.getWorldPosition(hPos)
-    dCur.subVectors(hPos, shPos)
-    if (dCur.lengthSq() < 1e-6) continue
-    desired.copy(shPos).addScaledVector(localX, 0.55 * sides[side]).add(new THREE.Vector3(0, -0.85, 0))
-    dDes.subVectors(desired, shPos)
-    if (dDes.lengthSq() < 1e-6) continue
-    q.setFromUnitVectors(dCur.clone().normalize(), dDes.clone().normalize())
-    sh.quaternion.premultiply(q)
+interface Attention {
+  age: number
+  aim: number
+  dip: number
+  force: number
+  yaw: number
+  pitch: number
+}
+
+interface Motion {
+  attention: Attention
+  action: number
+  gesture: number
+  lift: number
+  gaze: number
+  grip: number
+  lowered: number
+}
+
+// 眼睑闭合比睁开更快。在最短的一次眨眼中也完全闭合约 35 毫秒。
+function blinkAt(elapsed: number, duration: number): number {
+  if (elapsed <= 0 || elapsed >= duration) return 0
+  const t = elapsed / duration
+  return t < .35 ? THREE.MathUtils.smoothstep(t, 0, .35) : 1 - THREE.MathUtils.smoothstep(t, .545, 1)
+}
+
+function playerRig(model: THREE.Group, seat: Guardian, backs: THREE.Material, shade: THREE.Material) {
+  const side = seat === 2 ? 0 : seat === 1 ? 1 : -1
+  const root = model.getObjectByName('Player' + seat)!
+  const head = model.getObjectByName('Head' + seat)!
+  const fan = model.getObjectByName('Fan' + seat)!
+  model.getObjectByName('Left' + seat)!.name = 'pawLeft'
+  model.getObjectByName('Right' + seat)!.name = 'pawRight'
+  root.position.set(side * 5.47, .025, side ? -.29 : -4.07)
+  root.rotation.y = -side * 1.13
+  if (!side) root.scale.setScalar(1.025)
+  root.traverse(o => {
+    if (o instanceof THREE.Mesh) {
+      o.castShadow = true
+      o.receiveShadow = true
+    }
+  })
+  const shadow = new THREE.Mesh(new THREE.PlaneGeometry(3.5, 3.1), shade)
+  shadow.rotation.x = -Math.PI / 2
+  shadow.position.set(0, .003, .18)
+  shadow.userData.decoration = true
+  root.add(shadow)
+
+  // 牌背与玩家手牌共用几何体，每副牌仅显示有牌/无牌和最多五张的扇面。
+  const cards = new THREE.InstancedMesh(stock, backs, 5)
+  cards.castShadow = cards.receiveShadow = true
+  const slot = new THREE.Object3D()
+  fan.rotation.x = -.51
+  // 偶数余牌以半个间距对称居中。只在扇面张数改变时更新实例矩阵。
+  const layOutFan = (count: number) => {
+    cards.count = count
+    for (let index=0; index<count; index++) {
+      const i = index - (count - 1) * .5
+      slot.scale.setScalar(.51)
+      slot.position.set(i * CARD_W * (.192 + .014 * (5-count)), CARD_H * (.113 - .014 * i * i), -.033 + i * .011)
+      slot.rotation.set(.015 * Math.abs(i), -.006 * i, -i * .238)
+      slot.updateMatrix()
+      cards.setMatrixAt(index, slot.matrix)
+    }
+    cards.instanceMatrix.needsUpdate = true
+  }
+  layOutFan(5)
+  // 满扇的包围盒也包含局末窄扇，避免逐帧重新计算。
+  cards.computeBoundingBox()
+  cards.computeBoundingSphere()
+  fan.add(cards)
+  const tail = root.getObjectByName('Tail' + seat)
+  const pendant = head.getObjectByName('Pendant' + seat)
+  const bell = root.getObjectByName('Bell' + seat)
+  const ears = ['L','R'].map(d => head.getObjectByName('Ear' + d + seat))
+  const arms = ['L','R'].map(d => root.getObjectByName('Arm' + d + seat))
+  const wings = ['L','R'].map(d => root.getObjectByName('Wing' + d + seat))
+  const feathers = wings.map(wing => {
+    const shapes: number[][] = []
+    wing?.traverse(node => {
+      if (node instanceof THREE.Mesh && node.morphTargetInfluences) shapes.push(node.morphTargetInfluences)
+    })
+    return shapes
+  })
+  const left = root.getObjectByName('pawLeft')!
+  const paw = root.getObjectByName('pawRight')!
+  const rest = paw.position.clone()
+  const wrist = new THREE.Vector3()
+  const forearm = new THREE.Vector3()
+  const surfaces: THREE.Mesh[] = []
+  root.traverse(o => {
+    if (o instanceof THREE.Mesh && !o.userData.decoration && !o.name.startsWith('Lid')) surfaces.push(o)
+  })
+  const eyes = ['L','R'].map(d => head.getObjectByName('Eye' + d + seat))
+  const lids = ['L','R'].map(d => head.getObjectByName('Lid' + d + seat) as THREE.Mesh | undefined)
+  const baseAngle = -side * 1.13
+  const home = root.position.clone()
+  const homeScale = root.scale.x
+  const aperture = [3.29, 4.37, 3.81][seat - 1]
+  const blinkSpan = [.181, .216, .233][seat - 1]
+  const breathRate = [1.89, 1.276, 1.55][seat - 1]
+  const geometry = [1, 1.185, 1.17][seat - 1]
+  const handDepth = fan.position.z
+  const headHeight = head.position.y
+  let action = 2
+  let gesture = 2
+  let lift = 0
+  let gaze = 0
+  let grip = 0, lowered = 0
+  const idle = (): Attention => ({age:2, aim:0, dip:0, force:0, yaw:0, pitch:0})
+  let attention = idle()
+  let exhibition = false
+
+  return {
+    root, seat, surfaces,
+    motion: (): Motion => ({attention: {...attention}, action, gesture, lift, gaze, grip, lowered}),
+    arrange(shown: Guardian | null, cover: boolean, motion?: Motion) {
+      attention = motion?.attention ?? idle()
+      action = motion?.action ?? 2
+      gesture = motion?.gesture ?? 2
+      lift = motion?.lift ?? 0
+      gaze = motion?.gaze ?? 0
+      grip = motion?.grip ?? 0
+      lowered = motion?.lowered ?? 0
+      root.visible = shown === null || seat === shown
+      exhibition = shown === seat || cover
+      root.position.copy(home)
+      if (exhibition) root.position.set(0, .174, 0)
+      root.scale.setScalar(exhibition ? geometry : homeScale)
+      root.rotation.y = exhibition ? -.24 : baseAngle
+      if (cover) {
+        root.position.set(side * 1.876 + (side === 1 ? .071 : 0), .025, side ? -.08 : .698)
+        root.rotation.y = -side * .4 - .07
+        root.scale.setScalar(seat === 1 ? .961 : seat === 2 ? 1.057 : 1)
+      }
+    },
+    watch(x: number, z: number, force: number) {
+      // 在每一席的局部坐标内量出落牌方向。收小实际角度，近处的牌不会引起过度扭头。
+      const dx = x - home.x, dz = z - home.z
+      const yaw = Math.atan2(dx,dz) - baseAngle - side*.315
+      const tilt = Math.atan2(headHeight, Math.hypot(dx,dz))
+      attention.age = -[.018,.049,.031][seat-1]
+      attention.force = force
+      attention.aim = THREE.MathUtils.clamp(yaw, -.49, .49) * (.52 + force*.31)
+      attention.dip = THREE.MathUtils.clamp(tilt, .19, .57) * (.36 + force*.28)
+    },
+    origin() {
+      return fan.localToWorld(new THREE.Vector3(0, CARD_H * .194, .04))
+    },
+    update(t: number, dt: number, turn: number, count: number, reduced: boolean, speed: number, cover: boolean, fold = 0) {
+      const time = t + seat * 2.74
+      lift = THREE.MathUtils.damp(lift, seat === turn ? 1 : 0, 7, dt)
+      action += dt * speed
+      gesture += dt
+      // 出牌时手先向前送，点头与佩饰依次跟进，收回时保留很轻的回摆。
+      const envelope = (at: number, duration: number) =>
+        !reduced && at > 0 && at < duration ? Math.sin(Math.PI * at / duration) ** 2 : 0
+      const shown = THREE.MathUtils.clamp(count, 0, 5)
+      if (shown !== cards.count) layOutFan(shown)
+      // 鉴赏时收牌只作用于模型。实际牌数仍由单机或服务器管理。
+      cards.visible = fold < 1
+      cards.scale.setScalar(Math.max(.001, 1 - fold))
+      cards.position.set(0, -.116 * fold, -.142 * fold)
+      const close = shown ? (5 - shown) / 4 + .11 * fold : .11
+      const empty = shown ? fold : 1
+      grip = reduced ? close : THREE.MathUtils.damp(grip, close, 22, dt * speed)
+      // 最后一手先送牌再将爪子搁在膝前。下一副重新抬起，不影响发牌逻辑。
+      lowered = reduced ? empty : THREE.MathUtils.damp(lowered, action < .18 ? 0 : empty, 9, dt * speed)
+      const send = envelope(action, .30)
+      const nod = envelope(action - .065, .43)
+      const wave = envelope(gesture, .74) * (exhibition ? 1 : .683)
+      const tilt = wave * Math.cos(gesture * 7.45)
+      const swing = envelope(gesture - .17, .87) * Math.sin((gesture - .17) * 13.65)
+      // 各自呼吸，换气时头颈先动，手腕和吊饰略慢。静候时视线有短暂停留。
+      const phase = time * breathRate + .19 * Math.sin(.486 * time)
+      const breath = Math.sin(phase)
+      const follow = Math.sin(phase - .36)
+      const aside = envelope((time + .33) % (aperture * 1.619), 1.53) * Math.sin(time * .451)
+      const looking = exhibition || turn < 0 ? 0 : [0, 1, 0, -1][turn] || 0
+      gaze = THREE.MathUtils.damp(gaze, looking * .12 - side * .1 * lift, 5, dt)
+      // 先顺着牌看过去，再短暂低头，下一次压牌能平滑接续。大牌落桌时耳、翼与铃各自回弹。
+      const look = attention
+      look.age += dt
+      const jolt = look.force * envelope(look.age, .238)
+      const settle = look.force * envelope(look.age - .091, .667) * Math.sin((look.age - .091)*16)
+      const interest = envelope(look.age, .76 + look.force * .42)
+      look.yaw = reduced ? 0 : THREE.MathUtils.damp(look.yaw, look.aim*interest, 14, dt)
+      look.pitch = reduced ? 0 : THREE.MathUtils.damp(look.pitch, look.dip*interest, 11, dt)
+      const tiltX = cover ? -.151 : exhibition ? -.056 : -.288
+      const turnY = exhibition ? 0 : side * .315
+      head.position.y = headHeight + .007 * breath + lift * .015 - nod * .016 + wave * .014 + jolt * .052
+      head.rotation.set(tiltX + .012 * breath + nod * .155 + tilt * .114 + look.pitch - jolt * .116,
+        turnY + gaze + look.yaw + .021 * follow + .075 * aside + (seat === 2 ? .301 : .106) * tilt,
+        .019 * Math.cos(time * .78) + (seat === 2 ? .142 : -.108) * wave, 'YXZ')
+      fan.position.y = .562 + .007 * follow + lift * .038 + send * .056 + wave * .05 - lowered * .184
+      fan.position.z = handDepth + send * .099 + wave * .057 - lowered * .155 + grip * .038
+      fan.rotation.x = -.51 - .128 * send + .073 * lift + .246 * lowered
+      fan.rotation.z = .014 * Math.cos(phase - .29) + .077 * lift + tilt * .119
+      if (tail) {
+        tail.rotation.y = (.035 + (seat === 3 ? .091 : 0)) * Math.sin(.83 * phase - .6) + .149 * swing + .092 * settle
+        tail.rotation.z = seat === 3 ? -.033 * follow - .121 * wave : tilt * .078
+      }
+      if (bell) bell.rotation.z = .023 * follow + .271 * swing + .206 * settle + .156 * envelope(action - .19, .41)
+      if (pendant) {
+        pendant.rotation.z = .026 * follow - head.rotation.z + .221 * swing + .208 * settle
+        pendant.rotation.x = -.67 * (head.rotation.x - tiltX) + .091 * envelope(action - .178, .58)
+      }
+      // 朱漆猫松开一只爪招手，另一只爪保持握牌。青鸮展翼，白兔双耳错时弹起。
+      const beckon = seat === 3 ? envelope(gesture, .945) : 0
+      const pawRoll = Math.sin((gesture - .18) * 16.2) * beckon
+      const half = rest.x - .22 * grip
+      left.position.x = -half
+      left.rotation.x = (seat === 3 ? .353 : 0) + .42 * lowered
+      left.rotation.z = -.122 * lowered
+      paw.position.copy(rest)
+      paw.position.x = half + .299 * beckon + .039 * pawRoll
+      paw.position.y += .603 * beckon + .032 * pawRoll
+      paw.position.z += .145 * beckon
+      paw.rotation.x = left.rotation.x - 1.58 * beckon + .192 * pawRoll
+      paw.rotation.z = .122 * lowered - .12 * beckon + .178 * pawRoll
+      // 三席的等待间隔长短交替，眨眼时刻彼此错开。
+      const beat = (t + .782 * seat) % (2 * aperture + .91)
+      const blink = reduced ? 0 : Math.max(
+        blinkAt(beat, blinkSpan), blinkAt(beat - aperture, blinkSpan * 1.09),
+        blinkAt(gesture - .093, seat === 3 ? .338 : blinkSpan),
+      )
+      for (let i = 0; i < 2; i++) {
+        const sign = i ? 1 : -1
+        const arm = arms[i]
+        if (arm) {
+          // 手爪是扇面的子节点，前臂从肩部独立转动。取掌根在身体坐标中的位置，
+          // 按 Blender 袖口中心校正臂长和旋转，让收牌、挥爪、送牌都保持连接。
+          const hand = i ? paw : left
+          wrist.set(sign * .043, -.005, -.132).applyQuaternion(hand.quaternion).add(hand.position)
+            .applyQuaternion(fan.quaternion).add(fan.position).sub(arm.position)
+          const radial = .10 ** 2 + .227 ** 2
+          const length = Math.sqrt(Math.max(.22, wrist.lengthSq() - radial))
+          arm.scale.z = THREE.MathUtils.clamp(length / .583, .81, 1.36)
+          forearm.set(-sign * .10, -.227, .583 * arm.scale.z)
+          arm.quaternion.setFromUnitVectors(forearm.normalize(), wrist.normalize())
+        }
+        const wing = wings[i]
+        if (wing) {
+          const spread = envelope(gesture - i * .032, .81) * (exhibition ? 1 : .683)
+          for (const weight of feathers[i]) weight[0] = Math.max(spread, .298*jolt + .115*Math.abs(settle))
+          wing.rotation.z = sign * (.045 + .017 * follow + .066 * send + .112 * Math.cos(gesture * 12) * spread)
+          wing.rotation.y = sign * (.027 * wave + .15 * tilt)
+        }
+        const ear = ears[i]
+        const twitch = envelope((time + i * .16) % (aperture + 1.7 + i * .81), .291)
+        if (ear) {
+          ear.rotation.x = .012 * follow + .091 * nod + (seat === 2 ? .039 : .14) * twitch + swing * .102 + .155 * settle - jolt * .121
+          ear.rotation.z = (i ? 1 : -1) * (.019 * follow - .064 * twitch - .112 * wave - (seat === 1 ? .231 * envelope(gesture - i * .136, .53) : 0))
+        }
+        const eye = eyes[i]
+        if (eye) {
+          // 先看再转头。鸮主要用头颈定位，闭眼时角膜回到眼睑的基准曲面。
+          const travel = (1 - blink) * (seat === 2 ? .12 : 1)
+          eye.rotation.y = travel * (gaze * .12 + (look.aim * interest - look.yaw * .67) * .16 + aside * .025)
+          eye.rotation.x = travel * (nod * .034 + (look.dip * interest - look.pitch * .68) * .18 - .009 * follow)
+        }
+        const lid = lids[i]
+        if (lid?.morphTargetInfluences) {
+          lid.visible = blink > .004
+          const poses = lid.morphTargetInfluences
+          for (let j = 0; j < poses.length; j++) {
+            poses[j] = Math.max(0, 1 - Math.abs(1 + j - blink * poses.length))
+          }
+        }
+      }
+    },
+    play() { action = 0; attention.age = 2 },
+    react() { gesture = 0 },
   }
 }
 
-/**
- * 三个 AI 对手的 3D 形象：RobotExpressive（CC0，464KB）克隆 ×3，
- * 按座位换主色，Idle 基准循环 + 每 18–40s 随机手势（挥手/点头/竖拇指）。
- * GLB 放 public/models/，运行时 GLTFLoader 异步加载；加载完成前 show() 挂起。
- */
-export function createAvatarView(scene: THREE.Scene): AvatarView {
+export function createAvatarView(scene: THREE.Scene, prepare: (model: THREE.Group) => Promise<void>): AvatarView {
   const group = new THREE.Group()
   group.visible = false
   scene.add(group)
-
-  let loaded = false
-  let pendingSeats: Seat[] | null = null
-  let clips: THREE.AnimationClip[] = []
-  const mixers: THREE.AnimationMixer[] = []
-  const instances: THREE.Object3D[] = []
-  const shadows: THREE.Mesh[] = []
-  let idleActions: THREE.AnimationAction[] = []
-  let gestureTimer: number | null = null
-  let backTimer: number | null = null
-  let gestureLooping = false
-
-  const clearTimers = (): void => {
-    if (gestureTimer !== null) { clearTimeout(gestureTimer); gestureTimer = null }
-    if (backTimer !== null) { clearTimeout(backTimer); backTimer = null }
-  }
-
-  const applySeatColor = (root: THREE.Object3D, hex: number): void => {
-    const desat = new THREE.Color(0xb9b2a3)
-    root.traverse((o) => {
-      const mesh = o as THREE.Mesh
-      if (!mesh.isMesh || !mesh.material) return
-      const mats = Array.isArray(mesh.material) ? [...mesh.material] : [mesh.material]
-      for (let k = 0; k < mats.length; k++) {
-        const m = mats[k] as THREE.MeshStandardMaterial
-        if (!m || !m.isMeshStandardMaterial) continue
-        const c = m.clone()
-        if (m.name === 'Main') {
-          c.color.setHex(hex).lerp(desat, 0.18)
-          c.metalness = 0.08
-          c.envMapIntensity = 0.35
-        } else {
-          c.metalness = Math.min(c.metalness, 0.15)
-        }
-        c.roughness = Math.max(c.roughness, MATTE_ROUGHNESS)
-        mats[k] = c
-      }
-      mesh.material = Array.isArray(mesh.material) ? mats : mats[0]
+  const backs = new THREE.MeshStandardMaterial({ map: cardBackTexture(), side: THREE.DoubleSide, alphaTest: .5, roughness: .62 })
+  const shade = new THREE.MeshBasicMaterial({ map: guardianFootprint(), transparent: true, depthWrite: false })
+  let players: ReturnType<typeof playerRig>[] = []
+  let aiSeats: Seat[] = [1,2,3]
+  let active = -1
+  let counts = [27, 27, 27, 27]
+  let cover = false
+  let highQuality = false
+  let shown: Guardian | null = null
+  let plinth: THREE.Group | undefined
+  let angle = 0
+  let spin = 0
+  let folded = false, fold = 0
+  let t = 0
+  let disposed = false
+  let releaseMaterials: (() => void) | undefined
+  const reduced = matchMedia('(prefers-reduced-motion: reduce)')
+  const release = (tree: THREE.Object3D): void => {
+    const materials = new Set<THREE.Material>()
+    tree.traverse(o => {
+      if (!(o instanceof THREE.Mesh)) return
+      if (o instanceof THREE.InstancedMesh) o.dispose()
+      if (o.geometry !== stock) o.geometry.dispose()
+      for (const m of [o.material].flat()) if (m !== backs && m !== shade) materials.add(m)
     })
+    for (const m of materials) m.dispose()
   }
-
-  const shadowTex = makeShadowTexture()
-
+  type SetOfRigs = { model: THREE.Group; rigs: ReturnType<typeof playerRig>[] }
   const loader = new GLTFLoader()
-  loader.load(
-    'models/robot-expressive.glb',
-    (gltf) => {
-      clips = gltf.animations
-      const src = gltf.scene
-      const height = new THREE.Box3().setFromObject(src)
-      const scale = TARGET_HEIGHT / Math.max(height.max.y - height.min.y, 1e-3)
+  let standard: SetOfRigs | undefined
+  let fine: SetOfRigs | undefined
+  let loading = false
+  let displayed: SetOfRigs | undefined
 
-      for (const [i, seat] of AI_SEATS.entries()) {
-        // SkeletonUtils.clone：逐实例克隆骨骼（src.clone 共享 skeleton 会致蒙皮错位）
-        const inst = cloneSkeleton(src)
-        applySeatColor(inst, SEAT_COLORS[i])
-        inst.scale.setScalar(scale)
-
-        const [sx, sz] = SEAT_POS[seat]
-        const len = Math.hypot(sx, sz) || 1
-        inst.position.set((sx / len) * AVATAR_RADIUS, 0, (sz / len) * AVATAR_RADIUS)
-        const bbox = new THREE.Box3().setFromObject(inst)
-        inst.position.y = 0.06 - bbox.min.y // 脚落绒面
-        inst.lookAt(0, 0.6, 0) // 面向桌心
-        reposeArms(inst) // 手臂自然下垂到身体左右两侧（Idle 不动手臂，矫正不被覆盖）
-        group.add(inst)
-        instances.push(inst)
-
-        // 接触阴影（独立子物体：不随模型缩放/动画，贴在绒面上）
-        // depthTest:false 是刻意的：桌布/桌沿几何高度不保证低于脚底 1mm 的平面，关掉深度测试才稳定可见
-        const shadow = new THREE.Mesh(
-          new THREE.PlaneGeometry(2.1, 2.1),
-          new THREE.MeshBasicMaterial({
-            map: shadowTex, transparent: true, depthWrite: false, depthTest: false, opacity: 1,
-          }),
-        )
-        shadow.rotation.x = -Math.PI / 2
-        shadow.position.set(inst.position.x, 0.0625, inst.position.z)
-        shadow.renderOrder = 3
-        shadow.visible = false
-        group.add(shadow)
-        shadows.push(shadow)
-
-        const mixer = new THREE.AnimationMixer(inst)
-        mixers.push(mixer)
-      }
-      // 基准：Idle 循环
-      idleActions = mixers.map((m) => {
-        const idle = m.clipAction(THREE.AnimationClip.findByName(clips, BASE_ANIM) ?? clips[0])
-        idle.reset()
-        idle.play()
-        return idle
-      })
-      loaded = true
-      if (pendingSeats) applySeats(pendingSeats)
-    },
-    undefined,
-    (err) => console.error('[AvatarView] AI 形象加载失败：', err),
-  )
-
-  const playGesture = (name: string): void => {
-    const clip = THREE.AnimationClip.findByName(clips, name)
-    if (!clip) return
-    const gestActions = mixers.map((m, k) => {
-      const g = m.clipAction(clip)
-      g.reset()
-      g.setLoop(THREE.LoopOnce, 0)
-      g.clampWhenFinished = true
-      idleActions[k].crossFadeTo(g, 0.25, false)
-      g.play()
-      return g
-    })
-    // 手势播完淡回 Idle
-    backTimer = window.setTimeout(() => {
-      backTimer = null
-      for (let k = 0; k < gestActions.length; k++) gestActions[k].crossFadeTo(idleActions[k], 0.4, false)
-    }, clip.duration * 1000 + 350)
-  }
-
-  const scheduleGestures = (): void => {
-    if (!loaded || gestureLooping) return
-    gestureLooping = true
-    const loop = (): void => {
-      if (!group.visible) { gestureLooping = false; return }
-      gestureTimer = window.setTimeout(() => {
-        gestureTimer = null
-        if (!group.visible) { gestureLooping = false; return }
-        playGesture(GESTURES[(Math.random() * GESTURES.length) | 0])
-        loop()
-      }, 18000 + Math.random() * 22000)
+  function arrange(keepMotion = false) {
+    const next = (shown || highQuality) && fine ? fine : standard
+    const previous = keepMotion ? players : undefined
+    if (displayed !== next) {
+      if (displayed) group.remove(displayed.model)
+      if (next) group.add(next.model)
+      displayed = next
+      players = next?.rigs ?? []
     }
-    loop()
+    for (const p of players) {
+      p.root.userData.ai = aiSeats.includes(p.seat)
+      p.arrange(shown, cover, previous?.[p.seat - 1]?.motion())
+      // 切画质时接续出牌、展翼和抬头动作，不重播也不改变手中剩余张数。
+      if (shown) p.root.rotation.y = angle
+      if (cover || keepMotion) p.update(t, 0, active, counts[p.seat], reduced.matches, 1, cover, fold)
+    }
+    // 鉴赏退出时会换回对局模型，立即还原世界坐标供封面射线拾取。
+    if (cover || keepMotion) group.updateMatrixWorld(true)
   }
 
-  /** 按座位列表显隐三个形象（实例仅存在 1/2/3 座，座 0 自然不显示）。 */
-  const applySeats = (seats: Seat[]): void => {
-    const want = new Set(seats)
-    for (let i = 0; i < instances.length; i++) instances[i].visible = want.has(AI_SEATS[i])
-    for (let i = 0; i < shadows.length; i++) shadows[i].visible = want.has(AI_SEATS[i])
-    const anyVisible = instances.some((m) => m.visible)
-    group.visible = anyVisible
-    if (anyVisible) scheduleGestures()
+  async function loadRigs(file: string, detailed: boolean) {
+    const { scene: model } = await loader.loadAsync(import.meta.env.BASE_URL + 'models/' + file)
+    if (disposed) { release(model); return }
+    if (detailed) releaseMaterials = finishGuardians(model)
+    const rigs = ([1,2,3] as const).map(seat => playerRig(model,seat,backs,shade))
+    await prepare(model)
+    if (disposed) { release(model); return }
+    return { model, rigs }
   }
-  const showAt = (seats: Seat[]): void => {
-    if (!loaded) { pendingSeats = seats; return }
-    applySeats(seats)
+
+  let standardFailed = false
+  async function loadStandard() {
+    standardFailed = false
+    try {
+      standard = await loadRigs('guardians.glb', false)
+      if (!standard) return false
+      arrange()
+      return true
+    } catch {
+      standardFailed = true
+      console.warn('茶宠模型未能载入，保留牌桌模式。')
+      return false
+    }
+  }
+  let ready = loadStandard()
+
+  // 鉴赏与高画质共用一组精细模型。等待时继续绘制基础版，迟到的响应服从当前选择。
+  async function loadDetail() {
+    if (loading || fine || disposed) return
+    // 仅在玩家再次打开鉴赏、点茶宠或选择高画质时重试，不随画面循环请求。
+    if (standardFailed) ready = loadStandard()
+    if (!(await ready) || !(shown || highQuality) || disposed || loading || fine) return
+    loading = true
+    try {
+      fine = await loadRigs('guardians-detail.glb', true)
+      if ((shown || highQuality) && !disposed) arrange(true)
+    } catch {
+      console.warn('精细模型未能载入，保留基础模型。')
+    } finally {
+      loading = false
+    }
   }
 
   return {
-    show: () => showAt(AI_SEATS),
-    hide: () => {
-      pendingSeats = null
-      applySeats([])
-      clearTimers()
+    get ready() { return ready },
+    setHighQuality(enabled) {
+      const changed = highQuality !== enabled
+      highQuality = enabled
+      if (changed && fine && !shown) arrange(true)
+      if (enabled && !fine) void loadDetail()
     },
-    showAt,
-    isVisible: () => group.visible,
-    isLoaded: () => loaded,
+    cover(enabled) {
+      cover = enabled
+      group.visible = cover
+      arrange()
+    },
+    pick(ray) {
+      if (!cover || shown || !group.visible) return
+      // 忽略桌上的接触阴影与闭合时才可见的眼睑。相邻模型重叠时取最近的三角面。
+      const hit = ray.intersectObjects(players.flatMap(p => p.surfaces), false)[0]
+      return hit && players.find(p => p.surfaces.includes(hit.object as THREE.Mesh))?.seat
+    },
+    exhibit(seat) {
+      cover = false
+      shown = seat
+      if (!shown) { folded = false; fold = 0 }
+      if (seat && !plinth) {
+        plinth = makePlinth()
+        group.add(plinth)
+      }
+      if (plinth) plinth.visible = !!seat
+      group.visible = seat !== null
+      spin = 0
+      angle = seat === 3 ? .225 : -.225
+      arrange()
+      if (seat) void loadDetail()
+    },
+    holdFan(visible) { if (shown) folded = !visible },
+    rotate(delta, velocity = 0) {
+      angle = (angle + delta) % (2 * Math.PI)
+      spin = reduced.matches ? 0 : THREE.MathUtils.clamp(velocity, -6.5, 6.5)
+    },
+    react: seat => {
+      const actor = seat ?? shown
+      if (actor && group.visible) players.find(p => p.seat === actor && p.root.visible)?.react()
+    },
+    passCard(from, to) {
+      if (!group.visible || cover || shown || reduced.matches) return
+      const [sx,sz] = SEAT_POS[from], [tx,tz] = SEAT_POS[to]
+      for (const p of players) {
+        if (!p.root.visible) continue
+        if (p.seat === from) p.play()
+        else p.watch((sx+tx)*.5, (sz+tz)*.5, 0)
+      }
+    },
+    watchPlay(seat, count, tier) {
+      if (!group.visible || cover || shown || reduced.matches) return
+      const {x,z} = playFootprint(seat,count)
+      const force = tier ? Math.min(.39 + (tier - 4) * .133, 1) : 0
+      for (const p of players) {
+        if (p.seat !== seat && p.root.visible) p.watch(x,z,force)
+      }
+    },
+    origin: seat => players.find(p => p.seat === seat && p.root.visible && group.visible)?.origin(),
+    show: () => { group.visible = true },
+    showAt: seats => {
+      group.visible = true
+      aiSeats = seats
+      for (const p of players) p.root.userData.ai = seats.includes(p.seat)
+    },
+    hide: () => { group.visible = false },
+    setTurn: (seat, next) => {
+      for (const p of players) if (next[p.seat] < counts[p.seat]) p.play()
+      active = seat
+      counts = next.slice()
+    },
     getGroup: () => group,
-    update: (dt) => {
-      for (const m of mixers) m.update(dt)
+    getInstances: () => players.map(p => p.root),
+    isVisible: () => group.visible,
+    isLoaded: () => players.length === 3,
+    detailState: () => ({detailedReady: !!fine, usingDetail: !!fine && displayed === fine}),
+    update(dt, speed = 1) {
+      if (!group.visible) return
+      if (shown && !reduced.matches && Math.abs(spin) > .003) {
+        angle += spin * dt
+        spin *= Math.exp(-dt * 5.44)
+      }
+      if (shown) {
+        const step = reduced.matches ? 1 : dt / .31
+        fold = folded ? Math.min(1,fold + step) : Math.max(0,fold - step)
+      }
+      t += reduced.matches ? 0 : dt
+      for (const p of players) {
+        if (!p.root.visible) continue
+        if (shown) p.root.rotation.y = angle
+        p.update(t, reduced.matches ? 1 : dt, active, counts[p.seat], reduced.matches, speed, cover, THREE.MathUtils.smoothstep(fold,0,1))
+      }
     },
-    dispose: () => {
-      clearTimers()
+    dispose() {
+      disposed = true
       scene.remove(group)
-      shadowTex.dispose()
-      for (const s of shadows) {
-        s.geometry.dispose()
-        ;(s.material as THREE.Material).dispose()
-      }
-      for (const m of mixers) {
-        m.stopAllAction()
-        m.uncacheRoot(m.getRoot())
-      }
-      group.traverse((o) => {
-        const mesh = o as THREE.Mesh
-        if (!mesh.isMesh) return
-        const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material]
-        for (const mt of mats) (mt as THREE.Material).dispose()
-        mesh.geometry.dispose()
-      })
+      if (standard) release(standard.model)
+      if (fine) release(fine.model)
+      if (plinth) release(plinth)
+      releaseMaterials?.()
+      backs.dispose()
+      shade.dispose()
     },
   }
 }

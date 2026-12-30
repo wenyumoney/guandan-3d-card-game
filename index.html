@@ -7,10 +7,52 @@
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="mobile-web-app-capable" content="yes" />
     <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%237a2230'/%3E%3Ctext x='16' y='23' font-size='20' text-anchor='middle' fill='%23e6cf95' font-family='KaiTi,serif'%3E%E6%8E%BC%3C/text%3E%3C/svg%3E" />
-    <title>掼蛋 · 3D 卡牌</title>
+    <meta name="theme-color" content="#071c24" />
+    <title>掼蛋 · 茶叙</title>
+    <script>
+      // 模块或它的依赖下载失败时，入口代码本身无法显示错误。
+      window.addEventListener('error', function onFailure(event) {
+        const entry = event.target
+        if (!(entry instanceof HTMLScriptElement) || entry.type !== 'module' || !entry.src.endsWith('.js')) return
+        window.removeEventListener('error', onFailure, true)
+        function offerRetry() {
+          const status = document.getElementById('prepare-note')
+          if (!status) return
+          status.textContent = '牌桌加载失败，请检查网络'
+          const retry = document.createElement('button')
+          retry.textContent = '重新加载'
+          retry.onclick = () => location.reload()
+          status.after(retry)
+        }
+        if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', offerRetry, { once: true })
+        else offerRetry()
+      }, true)
+    </script>
+    <link rel="preload" as="fetch" crossorigin href="/art/teahouse-light.bin" fetchpriority="low" />
+    <link rel="preload" as="fetch" crossorigin href="/models/guardians.glb" fetchpriority="low" />
+    <style>
+      body { margin: 0; background: #071c24; }
+      #preparing {
+        position: absolute; inset: 0; display: grid; place-content: center; z-index: 9;
+        text-align: center; font: 15px/2 system-ui,sans-serif; color: #c7dcd6; letter-spacing: .16em;
+        background: radial-gradient(ellipse at 50% 62%, #143c40, #051822 75%);
+      }
+      #preparing span { font: 600 clamp(30px,7vmin,62px)/1.6 KaiTi,serif; color: #ffe4b3; }
+      #preparing button {
+        margin: 10px auto 0; min-height: 44px; padding: 0 24px; border: 1px solid #e8bc78;
+        border-radius: 8px; background: #124445; color: #ffedc7; cursor: pointer; font: inherit;
+      }
+      #preparing::after {
+        content: ""; height: 1px; background: linear-gradient(90deg, transparent, #f8c16b, transparent);
+        margin: 14px auto 0; width: 90%;
+      }
+      #app:has(#menu,#lobby) #preparing { display: none; }
+    </style>
   </head>
   <body>
-    <div id="app"></div>
+    <div id="app">
+      <div id="preparing" role="status"><span>掼蛋 · 茶叙</span><div id="prepare-note">正在布置牌桌</div></div>
+    </div>
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>

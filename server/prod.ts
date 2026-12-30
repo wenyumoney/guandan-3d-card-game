@@ -1,14 +1,15 @@
 // 掼蛋 3D 卡牌 — 生产服务器
 // 单端口：HTTP 静态文件 + WebSocket 游戏通信
-// 启动：node server/prod.ts  或  npx tsx server/prod.ts
+// 启动：npm start
 
-import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
-import { readFile } from 'node:fs/promises'
+import { Server, type RequestListener, type IncomingMessage, type ServerResponse } from 'node:http'
+import { createReadStream } from 'node:fs'
+import { readFile, stat } from 'node:fs/promises'
+import { pipeline } from 'node:stream/promises'
 import { join, extname } from 'node:path'
-import { fileURLToPath } from 'node:url'
-import { WebSocketServer, WebSocket } from 'ws'
-import { RoomManager } from './room.js'
-import type { Seat } from '../src/core/deal.js'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import { WebSocketServer } from 'ws'
+import { attachGameServer } from './socket.js'
 
 const PORT = parseInt(process.env.PORT ?? '8787', 10)
 const DIST = join(fileURLToPath(import.meta.url), '../../dist')
@@ -20,156 +21,149 @@ const MIME: Record<string, string> = {
   '.wasm': 'application/wasm',
   '.json': 'application/json',
   '.glb': 'model/gltf-binary',
+  '.bin': 'application/octet-stream',
   '.png': 'image/png',
   '.jpg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.mp3': 'audio/mpeg',
+  '.wav': 'audio/wav',
   '.svg': 'image/svg+xml',
 }
 
-const server = createServer(async (req: IncomingMessage, res: ServerResponse) => {
-  // 静态文件
-  let path = (req.url ?? '/').split('?')[0]
-  if (path === '/') path = '/index.html'
+// 支持移动播放器的单段、开放尾端和后缀请求。多段及未知单位按完整资源响应。
+function assetRange(header: string | undefined, size: number) {
+  if (!header || !/^bytes=/i.test(header) || header.includes(',')) return undefined
+  const parts = /^bytes=(\d*)-(\d*)$/i.exec(header)
+  if (!parts || (!parts[1] && !parts[2])) return null
+  const start = parts[1] ? Number(parts[1]) : Math.max(0, size - Number(parts[2]))
+  const end = parts[1] && parts[2] ? Math.min(Number(parts[2]), size - 1) : size - 1
+  return start > end ? null : { start, end }
+}
 
-  try {
-    const file = await readFile(join(DIST, path))
-    res.writeHead(200, { 'Content-Type': MIME[extname(path)] ?? 'application/octet-stream' })
-    res.end(file)
-  } catch {
-    // SPA fallback
+const compressible = new Set(['.glb', '.js', '.css'])
+const assets = new Set([...compressible, '.wav', '.mp3', '.webp', '.bin'])
+
+// 客户端明确支持 Brotli 才启用。没有压缩副本的旧构建也可直接使用。
+function acceptsBrotli(header = '') {
+  return header.split(',').some(part => {
+    const match = /^br(?:\s*;\s*q\s*=\s*(0(?:\.\d{0,3})?|1(?:\.0{0,3})?))?$/i.exec(part.trim())
+    return !!match && (match[1] === undefined || Number(match[1]) > 0)
+  })
+}
+
+async function serveAsset(req: IncomingMessage, res: ServerResponse, filename: string, extension: string): Promise<void> {
+  const file = await stat(filename).catch(() => null)
+  if (!file?.isFile()) {
+    res.writeHead(404)
+    res.end()
+    return
+  }
+
+  const modified = file.mtime.toUTCString()
+  // 同一路径的原件与压缩副本内容等价，使用相同的弱校验值。续传始终按原件的字节位置读取。
+  const vary = compressible.has(extension)
+  if (vary) res.setHeader('Vary', 'Accept-Encoding')
+  const packed = vary && !req.headers.range && acceptsBrotli(req.headers['accept-encoding'])
+    ? await stat(filename + '.br').catch(() => null) : null
+  const compressed = packed && packed.isFile() && packed.mtimeMs >= file.mtimeMs && packed.size < file.size ? packed : undefined
+  if (compressed) res.setHeader('Content-Encoding', 'br')
+  const tag = '"' + file.size.toString(36) + '-' + file.mtimeMs.toString(36) + '"'
+  res.setHeader('Cache-Control', 'no-cache')
+  res.setHeader('ETag', 'W/' + tag)
+  res.setHeader('Last-Modified', modified)
+  res.setHeader('Accept-Ranges', compressed ? 'none' : 'bytes')
+  const tags = req.headers['if-none-match']
+  const fresh = tags !== undefined
+    ? tags.trim() === '*' || tags.split(',').some(t => t.trim().replace(/^W\//, '') === tag)
+    : req.headers['if-modified-since'] === modified
+  if (fresh && (req.method === 'GET' || req.method === 'HEAD')) {
+    res.writeHead(304)
+    res.end()
+    return
+  }
+  // 弱 ETag 只用于整文件校验。分段续传只接受匹配的修改时间。
+  const ifRange = req.headers['if-range']
+  const header = req.method === 'GET' && (!ifRange || ifRange === modified) ? req.headers.range : undefined
+  const range = assetRange(header, file.size)
+  res.setHeader('Content-Type', MIME[extension])
+  if (range === null) {
+    res.writeHead(416, { 'Content-Range': `bytes */${file.size}`, 'Content-Length': 0 })
+    res.end()
+    return
+  }
+  if (range) res.setHeader('Content-Range', `bytes ${range.start}-${range.end}/${file.size}`)
+  const size = compressed?.size ?? file.size
+  res.writeHead(range ? 206 : 200, { 'Content-Length': range ? range.end - range.start + 1 : size })
+  if (req.method === 'HEAD') {
+    res.end()
+    return
+  }
+  // 请求方切换进度后会主动取消旧请求，pipeline 同步释放对应的文件流。
+  try { await pipeline(createReadStream(compressed ? filename + '.br' : filename, range), res) }
+  catch { res.destroy() }
+}
+
+// 升级后的套接字由 ws 管理。只关 HTTP 会让心跳定时器和房间留在进程里。
+class TableServer extends Server {
+  private readonly sockets = new WebSocketServer({ server: this, maxPayload: 16384 })
+  private stopping = false
+
+  constructor(handler: RequestListener) {
+    super(handler)
+    attachGameServer(this.sockets)
+  }
+
+  override close(done?: (err?: Error) => void): this {
+    if (!this.stopping) {
+      this.stopping = true
+      this.sockets.close()
+      for (const socket of this.sockets.clients) socket.terminate()
+    }
+    return super.close(done)
+  }
+}
+
+export function createProductionServer(directory = DIST) {
+  return new TableServer(async (req, res) => {
+    let path = (req.url ?? '/').split('?')[0]
+    if (path === '/') path = '/index.html'
+    if (path.includes('\\') || path.split('/').includes('..')) {
+      res.writeHead(400)
+      res.end('Invalid path')
+      return
+    }
+
+    const filename = join(directory, path)
+    const extension = extname(path).toLowerCase()
+    if (assets.has(extension)) return serveAsset(req, res, filename, extension)
     try {
-      const index = await readFile(join(DIST, 'index.html'))
-      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
-      res.end(index)
+      const file = await readFile(filename)
+      res.writeHead(200, { 'Content-Type': MIME[extension] ?? 'application/octet-stream' })
+      res.end(file)
     } catch {
-      res.writeHead(500)
-      res.end('Server error')
-    }
-  }
-})
-
-const wss = new WebSocketServer({ server })
-const rooms = new RoomManager()
-
-wss.on('connection', (ws: WebSocket) => {
-  let playerId: string | null = null
-  let roomCode: string | null = null
-
-  ws.on('message', (raw) => {
-    let msg: { type: string; [key: string]: unknown }
-    try { msg = JSON.parse(raw.toString()) } catch { return }
-    try { handle(msg, ws) } catch (e) { send(ws, { type: 'error', message: String(e) }) }
-  })
-
-  ws.on('close', () => {
-    if (roomCode && playerId) {
-      const tookOver = rooms.handleDisconnect(roomCode, playerId)
-      if (tookOver) {
-        broadcastToRoom(roomCode, { type: 'player_disconnected', playerId: playerId!, seat: tookOver.seat, name: tookOver.name })
-        rooms.scheduleAiTurn(roomCode, tookOver.seat)
+      // SPA fallback
+      try {
+        const index = await readFile(join(directory, 'index.html'))
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
+        res.end(index)
+      } catch {
+        res.writeHead(500)
+        res.end('Server error')
       }
-      rooms.leaveRoom(roomCode, playerId, ws)
     }
   })
-
-  // ── 消息分发 ──
-  function handle(msg: { type: string; [key: string]: unknown }, ws: WebSocket): void {
-    switch (msg.type) {
-      case 'ping': send(ws, { type: 'pong' }); break
-
-      case 'create_room': {
-        const { roomCode: code, playerId: pid } = rooms.createRoom(msg.playerName as string, ws)
-        playerId = pid; roomCode = code
-        send(ws, { type: 'room_created', roomCode: code, playerId: pid })
-        break
-      }
-
-      case 'join_room': {
-        const result = rooms.joinRoom(msg.roomCode as string, msg.playerName as string, ws)
-        if (!result.ok) { send(ws, { type: 'error', message: result.error! }); return }
-        playerId = result.playerId!; roomCode = msg.roomCode as string
-        const base = { type: 'room_joined' as const, roomCode: roomCode!, playerId: playerId!, players: result.players!, seats: result.seats! }
-        if (result.isMidGame) {
-          send(ws, { ...base, isMidGame: true, availableSeats: result.availableSeats! })
-        } else {
-          send(ws, base)
-        }
-        broadcastRoomUpdate(roomCode!)
-        break
-      }
-
-      case 'select_seat': {
-        if (!roomCode || !playerId) { send(ws, { type: 'error', message: '请先加入房间' }); return }
-        const r = rooms.selectSeat(roomCode, playerId, msg.seat as Seat)
-        if (!r.ok) { send(ws, { type: 'error', message: r.error! }); return }
-        if (r.syncData) {
-          // 中局重连选座 → 发送 game_sync 恢复游戏
-          send(ws, { type: 'game_sync', ...r.syncData })
-        }
-        broadcastRoomUpdate(roomCode)
-        break
-      }
-
-      case 'start_game': {
-        if (!roomCode || !playerId) { send(ws, { type: 'error', message: '请先加入房间' }); return }
-        const r = rooms.startGame(roomCode, playerId)
-        if (!r.ok) { send(ws, { type: 'error', message: r.error! }); return }
-        for (const sm of r.startMessages!) {
-          const c = rooms.getClient(roomCode, sm.playerId as string)
-          if (c) send(c, { type: 'game_start', ...sm })
-        }
-        const rc = roomCode
-        if (r.firstTurn) { const ft = r.firstTurn; setTimeout(() => broadcastToRoom(rc, ft), 1200) }
-        if (r.firstAiSeat != null) { const aiSeat = r.firstAiSeat as Seat; setTimeout(() => rooms.scheduleAiTurn(rc, aiSeat), 1200) }
-        break
-      }
-
-      case 'player_action': {
-        if (!roomCode || !playerId) { send(ws, { type: 'error', message: '请先加入房间' }); return }
-        const r = rooms.handleAction(roomCode, playerId, msg.action as Record<string, unknown>)
-        if (!r.ok) { send(ws, { type: 'error', message: r.error! }); return }
-        if (r.broadcast) for (const bm of r.broadcast) broadcastToRoom(roomCode, bm)
-        if (r.turnNotify) broadcastToRoom(roomCode, r.turnNotify)
-        if (r.nextAiSeat != null) rooms.scheduleAiTurn(roomCode, r.nextAiSeat as Seat)
-        break
-      }
-
-      case 'leave_room': {
-        if (roomCode && playerId) { rooms.leaveRoom(roomCode, playerId, ws); broadcastRoomUpdate(roomCode) }
-        roomCode = null; playerId = null
-        break
-      }
-    }
-  }
-})
-
-function broadcastRoomUpdate(code: string): void {
-  const info = rooms.getRoomInfo(code)
-  if (!info) return
-  const msg = { type: 'room_update', players: info.players, seats: info.seats }
-  for (const pid of info.playerIds) {
-    const c = rooms.getClient(code, pid)
-    if (c && c.readyState === WebSocket.OPEN) send(c, msg)
-  }
 }
 
-function broadcastToRoom(code: string, msg: Record<string, unknown>): void {
-  const info = rooms.getRoomInfo(code)
-  if (!info) return
-  for (const pid of info.playerIds) {
-    const c = rooms.getClient(code, pid)
-    if (c && c.readyState === WebSocket.OPEN) send(c, msg)
-  }
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const host = process.env.GUANDAN_HOST ?? '0.0.0.0'
+  const server = createProductionServer()
+  const shutdown = () => { server.close() }
+  process.once('SIGINT', shutdown)
+  process.once('SIGTERM', shutdown)
+  server.listen(PORT, host, () => {
+    const address = server.address()
+    const port = address && typeof address !== 'string' ? address.port : PORT
+    console.log(`🀄 掼蛋联机服务器 → http://${host}:${port}`)
+    console.log(`   静态文件: ${DIST}`)
+  })
 }
-
-function send(ws: WebSocket, msg: Record<string, unknown>): void {
-  if (ws.readyState === WebSocket.OPEN) {
-    ws.send(JSON.stringify(msg))
-  } else {
-    console.warn(`[send] 丢弃 ${msg.type} — WebSocket 状态=${ws.readyState}`)
-  }
-}
-
-server.listen(PORT, '0.0.0.0', () => {
-  console.log(`🀄 掼蛋联机服务器 → http://0.0.0.0:${PORT}`)
-  console.log(`   静态文件: ${DIST}`)
-})

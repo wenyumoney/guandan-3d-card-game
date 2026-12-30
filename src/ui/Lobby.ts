@@ -5,7 +5,7 @@ import type { PlayerInfo, ServerMessage } from '../net/protocol'
 import type { Seat } from '../core/deal'
 
 const SEAT_NAME = ['南', '东', '北', '西']
-const SEAT_DESC = ['你 (下方)', '下家 (右方)', '队友 (上方)', '上家 (左方)']
+const SEAT_DESC = ['与北座搭档', '与西座搭档', '与南座搭档', '与东座搭档']
 
 export interface LobbyOpts {
   serverUrl: string
@@ -14,6 +14,7 @@ export interface LobbyOpts {
   onStart: (transport: ClientTransport, localSeat: Seat, msg: ServerMessage & { type: 'game_start' }) => void
   onJoinGame: (transport: ClientTransport, msg: ServerMessage & { type: 'game_sync' }) => void
   onBack: () => void
+  onSeated?: () => void
 }
 
 export function createLobby(root: HTMLElement, opts: LobbyOpts): void {
@@ -22,7 +23,8 @@ export function createLobby(root: HTMLElement, opts: LobbyOpts): void {
   if (import.meta.env.DEV) (window as any).__TRANSPORT__ = transport
   let playerId: string | null = null
   let roomCode: string | null = null
-  let availableSeats: number[] = []
+  let midGame = false
+  let confirmedSeat: Seat | null = null
 
   const el = document.createElement('div')
   el.id = 'lobby'
@@ -39,19 +41,19 @@ export function createLobby(root: HTMLElement, opts: LobbyOpts): void {
         <div class="lobby-actions">
           <button class="lobby-btn primary" id="btn-create">＋ 创建房间</button>
           <div class="lobby-join-row">
-            <input type="text" id="join-code" placeholder="房间码 4位数字" maxlength="4" pattern="\\d{4}" />
+            <input type="text" id="join-code" placeholder="4 位房间码" inputmode="numeric" maxlength="4" pattern="\\d{4}" />
             <button class="lobby-btn" id="btn-join">加入</button>
           </div>
         </div>
         <div class="lobby-name-row">
-          <label>昵称 <input type="text" id="player-name" placeholder="你的昵称" maxlength="8" value="${opts.playerName ?? ''}" /></label>
+          <label>昵称 <input type="text" id="player-name" placeholder="你的昵称" maxlength="8" /></label>
         </div>
         <p class="lobby-status" id="lobby-status">输入房间码或创建新房间</p>
         <button class="lobby-back" id="btn-back">← 返回</button>
       </div>
 
       <!-- 房间内 -->
-      <div class="lobby-room" id="lobby-room" style="display:none">
+      <div class="lobby-room" id="lobby-room" hidden>
         <div class="room-code-bar">
           <div class="room-code-label">房 间 码</div>
           <div class="room-code-big" id="room-code-display">····</div>
@@ -88,62 +90,97 @@ export function createLobby(root: HTMLElement, opts: LobbyOpts): void {
   const $connBadge = el.querySelector('#lobby-conn')! as HTMLSpanElement
   const $btnCreate = el.querySelector('#btn-create')! as HTMLButtonElement
   const $btnJoin = el.querySelector('#btn-join')! as HTMLButtonElement
+  const $joinCode = el.querySelector('#join-code')! as HTMLInputElement
 
   // 昵称持久化（localStorage），减少重复输入
   const NICK_KEY = 'guandan-nick'
-  const savedNick = localStorage.getItem(NICK_KEY)
-  if (savedNick && !$nameInput.value.trim()) $nameInput.value = savedNick
+  $nameInput.value = opts.playerName ?? ''
+  try { $nameInput.value ||= localStorage.getItem(NICK_KEY) ?? '' } catch { /* 可禁用存储 */ }
   $nameInput.addEventListener('input', () => {
     const v = $nameInput.value.trim()
-    if (v) localStorage.setItem(NICK_KEY, v)
+    try { localStorage.setItem(NICK_KEY, v) } catch { /* 可禁用存储 */ }
   })
 
-  function nameInput(): string {
-    return $nameInput.value.trim() || '玩家'
+  function setStatus(text: string): void {
+    const target = roomCode ? $roomStatus : $status
+    target.textContent = text
   }
-
-  function setStatus(text: string): void { $status.textContent = text }
 
   // ── 连接状态徽章 ──
   const CONN_TEXT: Record<string, string> = {
     idle: '● 未连接', connected: '● 已连接', reconnecting: '⟳ 重连中…', disconnected: '● 已断开',
   }
-  transport.onConnectionChange((state) => {
+  const stopConnectionListener = transport.onConnectionChange((state) => {
     $connBadge.className = `conn-badge ${state}`
     $connBadge.textContent = CONN_TEXT[state] ?? '● 未知'
+    if (state === 'disconnected' && waiting !== undefined) cancelRequest('连接已断开，请重试')
+    if (state !== 'connected' && roomCode) {
+      $btnStart.disabled = true
+      setStatus(state === 'reconnecting' ? '正在恢复房间与座位…' : '连接已断开，请返回后重试')
+    }
   })
 
-  /** 连接中的按钮反馈（防重复点击） */
-  function withConnecting(btn: HTMLButtonElement, text: string, fn: () => void): void {
-    if (btn.disabled) return
-    const orig = btn.textContent
-    btn.disabled = true
-    btn.textContent = text
-    transport.connect()
-      .then(() => { btn.textContent = '✓'; setTimeout(() => { btn.disabled = false; btn.textContent = orig }, 400); fn() })
-      .catch(() => { btn.disabled = false; btn.textContent = orig; setStatus('❌ 无法连接服务器') })
+  // 协议回执不含请求编号。邀请、回座和手动操作共用一次请求，等回执后才能再次发送。
+  let waiting: number | undefined
+  const form = [$btnCreate, $btnJoin, $nameInput, $joinCode]
+  function finishRequest(): void {
+    if (waiting === undefined) return
+    clearTimeout(waiting)
+    waiting = undefined
+    for (const control of form) control.disabled = false
+  }
+
+  function cancelRequest(reason: string): void {
+    finishRequest()
+    // 超时要隔离迟到的回执，同时释放尚未确认的新名额。原座位恢复沿用传输层的取消规则。
+    transport.disconnect()
+    setStatus(reason)
+  }
+
+  async function requestRoom(code?: string): Promise<void> {
+    if (waiting !== undefined || roomCode) return
+    if (code !== undefined && !/^\d{4}$/.test(code)) { setStatus('请输入 4 位数字房间码'); return }
+    const playerName = $nameInput.value.trim() || '玩家'
+    if (code) $joinCode.value = code
+    for (const control of form) control.disabled = true
+    setStatus('正在连接服务器…')
+    const timer = window.setTimeout(() => cancelRequest('等待房间超时，请重试'), 15_000)
+    waiting = timer
+    try {
+      await transport.connect()
+      if (waiting !== timer) return
+      transport.setPlayerName(playerName)
+      transport.enableVisibilityReconnect()
+      setStatus(code ? '正在加入房间…' : '正在创建房间…')
+      transport.send(code ? { type: 'join_room', roomCode: code, playerName } : { type: 'create_room', playerName })
+    } catch {
+      if (waiting === timer) cancelRequest('无法连接服务器，请重试')
+    }
   }
 
   // ── 消息处理 ──
   const unsub = transport.onMessage((msg: ServerMessage) => {
     switch (msg.type) {
       case 'room_created': {
+        finishRequest()
         playerId = msg.playerId
         roomCode = msg.roomCode
         showRoom()
         $roomCodeDisplay.textContent = roomCode
         $roomStatus.textContent = '房间已创建！请选座，等待其他玩家加入'
-        updateSeatDisplay([])
-        updateStartButton([])
+        const host = [{ id: playerId, name: transport.playerName, seat: null }]
+        updateSeatDisplay(host)
+        updateStartButton(host)
         break
       }
       case 'room_joined': {
+        finishRequest()
         playerId = msg.playerId
         roomCode = msg.roomCode
-        availableSeats = msg.availableSeats ?? []
+        midGame = !!msg.isMidGame
         showRoom()
         $roomCodeDisplay.textContent = roomCode
-        if (availableSeats.length > 0) {
+        if (midGame) {
           // 中局重连 → 显示可选座位，隐藏开始按钮
           $btnStart.style.display = 'none'
           $roomStatus.textContent = '选择你要接管的座位'
@@ -151,16 +188,18 @@ export function createLobby(root: HTMLElement, opts: LobbyOpts): void {
           $btnStart.style.display = ''
           updateStartButton(msg.players)
         }
-        updateSeatDisplay(msg.players, availableSeats.length > 0 ? availableSeats : undefined)
+        updateSeatDisplay(msg.players)
         break
       }
       case 'room_update': {
-        updateSeatDisplay(msg.players, availableSeats.length > 0 ? availableSeats : undefined)
-        if (availableSeats.length === 0) updateStartButton(msg.players)
+        updateSeatDisplay(msg.players)
+        if (!midGame) updateStartButton(msg.players)
         break
       }
       case 'game_start': {
+        finishRequest()
         unsub()
+        stopConnectionListener()
         try {
           opts.onStart(transport, msg.localSeat, msg as ServerMessage & { type: 'game_start' })
         } catch (e) {
@@ -173,7 +212,9 @@ export function createLobby(root: HTMLElement, opts: LobbyOpts): void {
       }
       case 'game_sync': {
         // 断线重连 / 中途加入 → 直接进入游戏恢复状态
+        finishRequest()
         unsub()
+        stopConnectionListener()
         try {
           opts.onJoinGame(transport, msg as ServerMessage & { type: 'game_sync' })
         } catch (e) {
@@ -185,6 +226,7 @@ export function createLobby(root: HTMLElement, opts: LobbyOpts): void {
         break
       }
       case 'error': {
+        finishRequest()
         setStatus(`❌ ${msg.message}`)
         break
       }
@@ -193,38 +235,18 @@ export function createLobby(root: HTMLElement, opts: LobbyOpts): void {
   })
 
   // ── 按钮事件 ──
-  el.querySelector('#btn-create')!.addEventListener('click', () => {
-    setStatus('正在连接服务器…')
-    withConnecting($btnCreate, '连接中…', () => {
-      transport.setPlayerName(nameInput())
-      transport.enableVisibilityReconnect()
-      transport.send({ type: 'create_room', playerName: nameInput() })
-    })
-  })
-
-  el.querySelector('#btn-join')!.addEventListener('click', () => {
-    const code = (el.querySelector('#join-code')! as HTMLInputElement).value.trim()
-    if (!/^\d{4}$/.test(code)) { setStatus('请输入 4 位数字房间码'); return }
-    setStatus('正在连接服务器…')
-    withConnecting($btnJoin, '连接中…', () => {
-      transport.setPlayerName(nameInput())
-      transport.enableVisibilityReconnect()
-      transport.send({ type: 'join_room', roomCode: code, playerName: nameInput() })
-    })
-  })
-
-  el.querySelector('#btn-back')!.addEventListener('click', () => {
+  $btnCreate.addEventListener('click', () => void requestRoom())
+  $btnJoin.addEventListener('click', () => void requestRoom($joinCode.value.trim()))
+  function leaveLobby(): void {
+    finishRequest()
+    unsub()
+    stopConnectionListener()
     transport.disconnect()
     el.remove()
     opts.onBack()
-  })
-
-  el.querySelector('#btn-leave')!.addEventListener('click', () => {
-    transport.send({ type: 'leave_room' })
-    transport.disconnect()
-    el.remove()
-    opts.onBack()
-  })
+  }
+  el.querySelector('#btn-back')!.addEventListener('click', leaveLobby)
+  el.querySelector('#btn-leave')!.addEventListener('click', leaveLobby)
 
   $btnStart.addEventListener('click', () => {
     transport.send({ type: 'start_game' })
@@ -233,8 +255,10 @@ export function createLobby(root: HTMLElement, opts: LobbyOpts): void {
   // 复制邀请链接
   el.querySelector('#btn-copy-code')!.addEventListener('click', () => {
     if (!roomCode) return
-    const url = `${location.protocol}//${location.hostname}:${location.port}?room=${roomCode}`
-    navigator.clipboard.writeText(url).then(() => {
+    const url = new URL(location.pathname, location.origin)
+    url.searchParams.set('room', roomCode)
+    if (!navigator.clipboard) { setStatus('请分享房间码 ' + roomCode); return }
+    navigator.clipboard.writeText(url.href).then(() => {
       const btn = el.querySelector('#btn-copy-code')!
       btn.textContent = '✓ 已复制'
       btn.classList.add('copied')
@@ -252,7 +276,7 @@ export function createLobby(root: HTMLElement, opts: LobbyOpts): void {
   for (let s = 0; s < 4; s++) {
     const btn = el.querySelector(`#seat-${s}`)!
     btn.addEventListener('click', () => {
-      if (!roomCode) return
+      if (!roomCode || !transport.connected || btn.classList.contains('occupied')) return
       transport.send({ type: 'select_seat', seat: s as Seat })
     })
   }
@@ -260,17 +284,22 @@ export function createLobby(root: HTMLElement, opts: LobbyOpts): void {
   // ── UI 更新 ──
   function showRoom(): void {
     ($mode as HTMLElement).style.display = 'none'
-    ;($room as HTMLElement).style.display = ''
+    $room.removeAttribute('hidden')
   }
 
-  function updateSeatDisplay(players: PlayerInfo[], midGameAvailable?: number[]): void {
+  function updateSeatDisplay(players: PlayerInfo[]): void {
+    // 只在服务端确认自己的新座位时提示一次。其他人加入和重复广播保持安静。
+    const next = players.find(p => p.id === playerId)?.seat ?? null
+    if (next !== null && confirmedSeat !== next) opts.onSeated?.()
+    confirmedSeat = next
     // 清空（默认空位）
     for (let s = 0; s < 4; s++) {
       const nameEl = el.querySelector(`#seat-name-${s}`)!
       const btn = el.querySelector(`#seat-${s}`)! as HTMLButtonElement
       nameEl.textContent = '空位'
       btn.classList.remove('occupied', 'mine')
-      btn.disabled = midGameAvailable ? !midGameAvailable.includes(s) : false
+      btn.disabled = false
+      btn.querySelector('.seat-desc')!.textContent = SEAT_DESC[s]
     }
     // 填充已选座位
     for (const p of players) {
@@ -279,35 +308,34 @@ export function createLobby(root: HTMLElement, opts: LobbyOpts): void {
       const btn = el.querySelector(`#seat-${p.seat}`)! as HTMLButtonElement
       nameEl.textContent = p.name
       btn.classList.add('occupied')
-      if (p.id === playerId) btn.classList.add('mine')
+      btn.disabled = p.id !== playerId
+      if (p.id === playerId) {
+        btn.classList.add('mine')
+        btn.querySelector('.seat-desc')!.textContent = '你 · ' + SEAT_DESC[p.seat]
+      } else if (p.offline) btn.querySelector('.seat-desc')!.textContent = '断线保留'
     }
-    // 更新玩家列表
-    $playerList.innerHTML = players.map((p) =>
-      `<span class="player-tag${p.id === playerId ? ' mine' : ''}">${p.name}${p.seat !== null ? ` · ${SEAT_NAME[p.seat]}座` : ' · 未选座'}</span>`
-    ).join('')
+    $playerList.replaceChildren(...players.map((p, i) => {
+      const tag = document.createElement('span')
+      tag.className = 'player-tag' + (p.id === playerId ? ' mine' : '')
+      tag.textContent = (i === 0 && !midGame ? '房主 · ' : '') + p.name +
+        (p.offline ? ' · 掉线' : p.seat !== null ? ' · ' + SEAT_NAME[p.seat] + '座' : ' · 未选座')
+      return tag
+    }))
   }
 
   function updateStartButton(players: PlayerInfo[]): void {
     const seated = players.filter((p) => p.seat !== null).length
-    $btnStart.disabled = seated < 1
-    if (seated === 0) {
-      $btnStart.textContent = '请先选座'
-    } else if (seated === 1) {
-      $btnStart.textContent = `开始游戏（AI 补齐 ${4 - seated} 个空位）`
-    } else if (seated < 4) {
-      $btnStart.textContent = `开始游戏（AI 补齐 ${4 - seated} 个空位）`
-    } else {
-      $btnStart.textContent = '开始游戏'
-    }
+    const host = players[0]?.id === playerId
+    const offline = players.some(p => p.offline)
+    $btnStart.disabled = !host || seated < 1 || offline || !transport.connected
+    $btnStart.textContent = !host ? '等待房主开始' : offline ? '等待断线玩家重连'
+      : !seated ? '请先选座' : players.length === 4 ? '开始游戏'
+      : `开始游戏（AI 补齐 ${4 - players.length} 个空位）`
+    setStatus(offline ? '断线座位保留 15 秒' : !seated ? '选好座位，对面是你的队友'
+      : host ? (seated < players.length ? '开局时为未选座玩家自动安排座位' : '邀请朋友加入，或直接开始')
+      : '对面是你的队友，等待房主开始')
   }
 
   // ── 自动加入（URL 参数 ?room=XXXX）──
-  if (opts.autoJoinRoom) {
-    setStatus('正在加入房间…')
-    transport.setPlayerName(nameInput())
-    transport.connect().then(() => {
-      transport.enableVisibilityReconnect()
-      transport.send({ type: 'join_room', roomCode: opts.autoJoinRoom!, playerName: nameInput() })
-    }).catch(() => setStatus('❌ 无法连接服务器'))
-  }
+  if (opts.autoJoinRoom) void requestRoom(opts.autoJoinRoom)
 }

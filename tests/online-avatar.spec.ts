@@ -1,12 +1,12 @@
 /**
  * 联机 AI 形象集成测试：单人建房开局（AI 补齐空位）→ 服务端 game_start 的
- * seatPlayers 对 AI 座给 {playerId:''} → 客户端应识别并显示机器人形象。
+ * seatPlayers 对 AI 座给 {playerId:''} → 客户端应识别并显示机关兽形象。
  *
  * 运行：npx playwright test tests/online-avatar.spec.ts
  */
 import { test, expect } from '@playwright/test'
 
-test('联机建房单人开局：AI 座位显示机器人形象', async ({ page }) => {
+test('联机建房单人开局：AI 座位显示机关兽形象', async ({ page }) => {
   await page.goto('/')
   await page.waitForFunction(() => (window as any).__READY__ === true)
 
@@ -25,7 +25,7 @@ test('联机建房单人开局：AI 座位显示机器人形象', async ({ page 
   await expect(startBtn).toBeEnabled({ timeout: 8000 })
   await startBtn.click()
 
-  // 等 game_start → 机器人形象加载并显示（AI 空座被识别）
+  // 等 game_start → 机关兽形象加载并显示（AI 空座被识别）
   await page.waitForFunction(
     () => {
       const d = (window as any).__THREE_GAME_DIAGNOSTICS__?.()

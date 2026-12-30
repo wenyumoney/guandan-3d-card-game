@@ -1,38 +1,40 @@
 // 房间管理器：房间增删查、选座、游戏开始、行动校验、AI 调度。
 
 import { WebSocket } from 'ws'
-import { deal, teamOf, type Seat } from '../src/core/deal'
+import { PendingReturns, type DealNotice } from './return-window.js'
+import { randomInt, randomUUID } from 'node:crypto'
+import { teamOf, type Seat } from '../src/core/deal'
 import { createRound, play, pass, type RoundState } from '../src/core/round'
-import { initMatch, applyRoundResult, computeTribute, levelGain, type MatchState, type TributeResult } from '../src/core/scoring'
-import { mulberry32 } from '../src/core/rng'
-import { getCombos, beats, type Combo } from '../src/core/combos'
-import { generateBeating } from '../src/core/moves'
-import { singlePower, type Card, type NormalRank } from '../src/core/cards'
+import { initMatch, applyRoundResult, prepareRound, type MatchState } from '../src/core/scoring'
+import { mulberry32, type RandomIndex } from '../src/core/rng'
+import type { Combo } from '../src/core/combos'
+import type { Card, NormalRank } from '../src/core/cards'
 import { decideAction, type AIContext } from '../src/ai/ai'
-import type { PlayerInfo, PlayerAction } from '../src/net/protocol'
+import type { PlayerInfo, PlayerAction, ServerMessage } from '../src/net/protocol'
+export { biggestPayer } from '../src/core/scoring'
 
 // ── 简易 ID 生成 ──
 let idSeq = 0
 function uid(): string { return `p${Date.now().toString(36)}_${(idSeq++).toString(36)}` }
 function roomCodeGen(): string {
-  return String(Math.floor(1000 + Math.random() * 9000))
+  return String(randomInt(1000, 10000))
 }
 
-/** 在手牌之间移动一张牌。 */
-function moveCard(hands: Card[][], from: Seat, to: Seat, card: Card): void {
-  const idx = hands[from].findIndex((c) => c.id === card.id)
-  if (idx < 0) return
-  const [c] = hands[from].splice(idx, 1)
-  hands[to].push(c)
+interface GameStartResult {
+  ok: boolean
+  error?: string
+  startMessages?: Array<Omit<Extract<ServerMessage, { type: 'game_start' }>, 'type'> & { playerId: string }>
+  firstTurn?: { type: 'turn_notify'; seat: Seat; table: null }
+  firstAiSeat?: Seat | null
 }
 
-/** 进贡牌最大者先出（须按本局级牌水平比较——级牌仅次于王）。 */
-export function biggestPayer(transfers: Array<{ from: Seat; to: Seat; card: Card }>, level: NormalRank): Seat {
-  let best = transfers[0]
-  for (const t of transfers) {
-    if (singlePower(t.card, level) > singlePower(best.card, level)) best = t
-  }
-  return best.from
+function openingNotice({ turnedCard, firstSeat, tribute }: DealNotice, local: Seat): string {
+  const seatName = (s: Seat) => ['你', '下家', '队友', '上家'][(s - local + 4) % 4]
+  const face = (c: Card) => c.suit === 'JOKER' ? (c.rank === 'bj' ? '大王' : '小王')
+    : ({ S: '♠', H: '♥', D: '♦', C: '♣' })[c.suit] + c.rank
+  const intro = turnedCard ? `翻到 ${face(turnedCard)}` : tribute?.kang ? '抗贡'
+    : tribute?.transfers.map((t, i) => `${seatName(t.from)}贡${face(t.card)}，${seatName(t.to)}还${face(tribute.returns[i].card)}`).join(' · ')
+  return `${intro} · ${seatName(firstSeat)}先出`
 }
 
 // ── 玩家连接 ──
@@ -41,31 +43,36 @@ interface PlayerConn {
   name: string
   seat: Seat | null
   ws: WebSocket
+  // 仅发给本人。房间广播中的 playerId 不是重连凭证。
+  resumeToken?: string
+  manualReturn?: boolean
+  offlineAt?: number
+  releaseTimer?: ReturnType<typeof setTimeout>
 }
 
 // ── 游戏协调器（每个房间一局一个） ──
 export class GameCoordinator {
   round: RoundState
   match: MatchState
-  seed: number
+  previousWinningLevel?: NormalRank
   level: NormalRank
   lastFinished: Seat[] | null = null
   private aiRng: () => number
-  phase: 'play' | 'tribute_give' | 'tribute_return' = 'play'
+  // 每副牌新建协调器。只记录公开打出的牌，不随当前一墩的重连记录清空。
+  private readonly playedCards: Card[] = []
+  returns?: PendingReturns
+  get phase() { return this.returns ? 'tribute_return' : 'play' }
   /** 座位→玩家id映射（null=AI） */
   seatPlayers: (string | null)[]
   /** 当前墩的出牌历史（用于断线重连恢复桌面状态）。leader 在清桌时重置。 */
   trickPlays: Array<{ seat: Seat; cardIds: string[]; combo: Combo }> = []
 
-  constructor(hands: Array<Array<{ id: string; suit: string; rank: string }>>, level: NormalRank, seed: number, match: MatchState, seatPlayers: (string | null)[]) {
+  constructor(hands: Card[][], level: NormalRank, aiSeed: number, match: MatchState, seatPlayers: (string | null)[], firstSeat: Seat = 0) {
     this.level = level
-    this.seed = seed
     this.match = match
     this.seatPlayers = seatPlayers
-    this.aiRng = mulberry32(seed * 7 + 1)
-    // 转换 Card 格式（id 里有所有信息，直接使用）
-    const cards = hands as unknown as Array<Array<import('../src/core/cards').Card>>
-    this.round = createRound(cards, level, 0) // 先默认 0 先出，可能会被进贡覆盖
+    this.aiRng = mulberry32(aiSeed * 7 + 1)
+    this.round = createRound(hands, level, firstSeat)
   }
 
   /** 获取某个座位的玩家 id（null = AI） */
@@ -76,6 +83,7 @@ export class GameCoordinator {
 
   /** AI 决策（在服务端运行） */
   aiDecide(seat: Seat): PlayerAction | null {
+    if (this.returns) return null
     const ctx: AIContext = {
       hand: this.round.hands[seat],
       table: this.round.table,
@@ -83,7 +91,7 @@ export class GameCoordinator {
       seat,
       level: this.level,
       handCounts: this.round.hands.map((h) => h.length),
-      seen: [], // 服务端可维护 seen 列表但当前简化
+      seen: this.playedCards,
       finished: this.round.finished,
       passes: this.round.passes,
       rng: this.aiRng,
@@ -95,24 +103,28 @@ export class GameCoordinator {
 
   /** 应用一个 PlayerAction（出牌或过牌），返回是否成功 */
   applyAction(action: PlayerAction): { ok: boolean; error?: string } {
+    if (this.returns) return { ok: false, error: '请稍候，正在还贡' }
     if (action.kind === 'pass') {
       const r = pass(this.round, action.seat)
+      if (r.ok && !this.round.table) this.trickPlays = []
       return { ok: r.ok, error: r.reason }
     }
     if (action.kind === 'play') {
+      if (!Array.isArray(action.cardIds) || !action.combo || action.cardIds.length > this.round.hands[action.seat].length) {
+        return { ok: false, error: '无效出牌' }
+      }
       // 从手牌中找到对应 cardIds 的牌
       const cards = action.cardIds
         .map((id) => this.round.hands[action.seat].find((c) => c.id === id))
-        .filter(Boolean) as import('../src/core/cards').Card[]
+        .filter(Boolean) as Card[]
       if (cards.length !== action.cardIds.length) {
         return { ok: false, error: '牌不在手牌中' }
       }
-      // 新一墩领牌 → 清桌面历史
-      if (this.round.table === null) {
-        this.trickPlays = []
-      }
-      this.trickPlays.push({ seat: action.seat, cardIds: action.cardIds, combo: action.combo })
       const r = play(this.round, action.seat, cards, action.combo)
+      if (r.ok) {
+        this.playedCards.push(...cards)
+        this.trickPlays.push({ seat: action.seat, cardIds: action.cardIds, combo: action.combo })
+      }
       return { ok: r.ok, error: r.reason }
     }
     return { ok: false, error: '未知动作类型' }
@@ -127,6 +139,8 @@ interface Room {
   phase: 'lobby' | 'playing' | 'settle'
   coordinator: GameCoordinator | null
   aiTimer: ReturnType<typeof setTimeout> | null
+  initialTimer?: ReturnType<typeof setTimeout>
+  idleTimer?: ReturnType<typeof setTimeout>
 }
 
 // ── 管理器 ──
@@ -134,8 +148,11 @@ export class RoomManager {
   private rooms = new Map<string, Room>()
   private MAX_ROOMS = 50
 
+  // 只有测试显式传入固定种子。每个房间按服务端实例取样，客户端不能设置牌序。
+  constructor(private readonly dealSource: RandomIndex | number = randomInt) {}
+
   // ── 房间操作 ──
-  createRoom(playerName: string, ws: WebSocket): { roomCode: string; playerId: string } {
+  createRoom(playerName: string, ws: WebSocket, resumable = false): { roomCode: string; playerId: string; resumeToken?: string } {
     if (this.rooms.size >= this.MAX_ROOMS) {
       throw new Error('服务器房间已满，请稍后再试')
     }
@@ -151,81 +168,140 @@ export class RoomManager {
       coordinator: null,
       aiTimer: null,
     }
-    room.players.set(pid, { id: pid, name: playerName, seat: null, ws })
+    const resumeToken = resumable ? randomUUID() : undefined
+    room.players.set(pid, { id: pid, name: playerName, seat: null, ws, resumeToken })
     this.rooms.set(code, room)
     console.log(`[房间] ${code} 创建 (创建者 ${playerName})`)
-    return { roomCode: code, playerId: pid }
+    return { roomCode: code, playerId: pid, resumeToken }
   }
 
-  joinRoom(code: string, playerName: string, ws: WebSocket): {
-    ok: boolean; error?: string; playerId?: string; players?: PlayerInfo[]; seats?: (string | null)[]; isMidGame?: boolean; availableSeats?: number[]
+  joinRoom(code: string, playerName: string, ws: WebSocket, resumable = false, resumeToken?: string): {
+    ok: boolean; error?: string; playerId?: string; resumeToken?: string; isMidGame?: boolean; availableSeats?: number[]
   } {
     const room = this.rooms.get(code)
-    if (!room) return { ok: false, error: '房间不存在' }
+    if (!room) return { ok: false, error: '房间不存在或已关闭' }
 
-    // lobby 阶段：正常加入（最多4人）
-    if (room.phase === 'lobby') {
-      if (room.players.size >= 4) return { ok: false, error: '房间已满（最多4人）' }
-      const pid = uid()
-      room.players.set(pid, { id: pid, name: playerName, seat: null, ws })
-      console.log(`[房间] ${code} ${playerName} 加入 (${room.players.size}/4)`)
-      return { ok: true, playerId: pid, players: this.playerList(room), seats: room.seats, isMidGame: false }
+    if (resumeToken) {
+      const p = [...room.players.values()].find((item) => item.resumeToken === resumeToken)
+      if (!p) return { ok: false, error: '座位保留已到期，请重新加入房间' }
+      // 移动网络切换时，旧连接可能尚未关闭。先换绑，再关闭旧连接。
+      const previous = p.ws
+      p.ws = ws
+      if (p.releaseTimer) clearTimeout(p.releaseTimer)
+      p.releaseTimer = undefined
+      p.offlineAt = undefined
+      if (previous.readyState === WebSocket.OPEN) previous.close(4001, 'Resumed elsewhere')
+      this.resumePlay(room, p)
+      return { ok: true, playerId: p.id, resumeToken, isMidGame: room.phase !== 'lobby', availableSeats: this.availableSeats(room) }
     }
 
-    // playing/settle 阶段：断线重连或中途加入 → 返回可选 AI 座位，让玩家自己选
-    const coord = room.coordinator
-    if (!coord) return { ok: false, error: '游戏状态异常' }
-
-    // 收集所有 AI 空座（玩家断线后座位变 null，或原本就是 AI）
-    const availableSeats: number[] = []
-    for (let s = 0; s < 4; s++) {
-      if (coord.seatPlayers[s] === null) availableSeats.push(s)
-    }
-    if (availableSeats.length === 0) return { ok: false, error: '房间已满，没有空位' }
-
-    // 加入但不分配座位 — 等客户端发 select_seat
+    if (room.players.size >= 4) return { ok: false, error: '房间已满（含断线保留座位）' }
     const pid = uid()
-    const conn: PlayerConn = { id: pid, name: playerName, seat: null, ws }
-    room.players.set(pid, conn)
-    console.log(`[房间] ${code} ${playerName} 重连加入，可选座位: [${availableSeats}] (${room.players.size}/4)`)
-    return { ok: true, playerId: pid, players: this.playerList(room), seats: room.seats, isMidGame: true, availableSeats }
+    const token = resumable ? randomUUID() : undefined
+    room.players.set(pid, { id: pid, name: playerName, seat: null, ws, resumeToken: token })
+    if (room.idleTimer) clearTimeout(room.idleTimer)
+    room.idleTimer = undefined
+    return { ok: true, playerId: pid, resumeToken: token, isMidGame: room.phase !== 'lobby', availableSeats: this.availableSeats(room) }
   }
 
-  leaveRoom(code: string, playerId: string, ws: WebSocket): void {
+  private availableSeats(room: Room): number[] {
+    return room.seats.flatMap((id, seat) => id === null ? [seat] : [])
+  }
+
+  private hasOnlineSeats(room: Room): boolean {
+    return [...room.players.values()].some(p => p.seat !== null && p.offlineAt == null)
+  }
+
+  private aiDelay(room: Room, seat: Seat): number {
+    const id = room.seats[seat]
+    const since = id && room.players.get(id)?.offlineAt
+    // 短暂断网先保留出牌机会。首次掉线超过 8 秒才临时代打。
+    return since ? Math.max(700, since + 8000 - Date.now()) : 700
+  }
+
+  private resumePlay(room: Room, p: PlayerConn): void {
+    if (room.idleTimer) clearTimeout(room.idleTimer)
+    room.idleTimer = undefined
+    const coord = room.coordinator
+    if (!coord || p.seat === null) return
+    coord.seatPlayers[p.seat] = p.id
+    if (coord.returns) {
+      coord.returns.resume(() => this.finishReturns(room, coord))
+      return
+    }
+    if (room.phase === 'settle') {
+      if (!room.aiTimer) this.scheduleNextRound(room.code)
+      return
+    }
+    if (coord.round.current === p.seat && room.aiTimer) {
+      clearTimeout(room.aiTimer)
+      room.aiTimer = null
+    }
+    if (!room.initialTimer && coord.isAi(coord.round.current)) {
+      this.scheduleAiTurn(room.code, coord.round.current)
+    }
+  }
+
+  // 显式离开立即释放，非主动断线短期保留座位，仅原连接的令牌可恢复。
+  leaveRoom(code: string, playerId: string, ws: WebSocket, interrupted = false): void {
     const room = this.rooms.get(code)
-    if (!room) return
-    const p = room.players.get(playerId)
-    if (!p) return
-    // 释放座位
-    if (p.seat !== null) {
-      room.seats[p.seat] = null
-      // 同步更新 coordinator 的 seatPlayers（若游戏进行中）
-      if (room.coordinator) {
-        room.coordinator.seatPlayers[p.seat] = null
+    const p = room?.players.get(playerId)
+    if (!room || !p || p.ws !== ws) return
+    const seat = p.seat
+    if (seat !== null && room.coordinator) room.coordinator.seatPlayers[seat] = null
+    if (interrupted && p.resumeToken) {
+      p.offlineAt = Date.now()
+      p.releaseTimer = setTimeout(() => {
+        this.leaveRoom(code, playerId, ws)
+        this.broadcastRoom(code)
+      }, room.phase === 'lobby' ? 15000 : 90000)
+    } else {
+      if (p.releaseTimer) clearTimeout(p.releaseTimer)
+      if (seat !== null) room.seats[seat] = null
+      room.players.delete(playerId)
+    }
+    const coord = room.coordinator
+    if (seat !== null && !room.players.has(playerId)) coord?.returns?.withdraw(seat, playerId)
+    if (!this.hasOnlineSeats(room)) {
+      if (room.aiTimer) clearTimeout(room.aiTimer)
+      room.aiTimer = null
+      coord?.returns?.pause()
+    } else if (coord?.returns) {
+      if (coord.returns.complete) this.finishReturns(room, coord)
+    } else if (seat !== null && !room.initialTimer) {
+      this.scheduleAiTurn(code, seat)
+    }
+    if (room.players.size === 0) {
+      // 兼容未协商断线令牌的旧客户端，仍允许短时按房间码重新选座。
+      if (interrupted && room.coordinator) {
+        room.idleTimer = setTimeout(() => this.removeRoom(room), 90000)
+      } else {
+        this.removeRoom(room)
       }
     }
-    room.players.delete(playerId)
-    console.log(`[房间] ${code} ${p.name} 离开 (${room.players.size}/4)`)
-    // lobby 阶段无玩家则删除；playing/settle 保留（AI 接管或等待重连）
-    if (room.players.size === 0 && room.phase === 'lobby') {
-      this.cleanupRoom(room)
-      this.rooms.delete(code)
-      console.log(`[房间] ${code} 已删除`)
+  }
+
+  broadcastRoom(code: string): void {
+    const room = this.rooms.get(code)
+    if (!room) return
+    const message = JSON.stringify({ type: 'room_update', seats: room.seats, players: this.playerList(room) })
+    for (const p of room.players.values()) {
+      if (p.ws.readyState === WebSocket.OPEN) p.ws.send(message)
     }
   }
 
   selectSeat(code: string, playerId: string, seat: number): { ok: boolean; error?: string; syncData?: Record<string, unknown> } {
     // 防守性校验：seat 必须为 0-3
-    if (seat < 0 || seat > 3) return { ok: false, error: '无效座位' }
+    if (!Number.isInteger(seat) || seat < 0 || seat > 3) return { ok: false, error: '无效座位' }
     const seatVal = seat as Seat
     const room = this.rooms.get(code)
     if (!room) return { ok: false, error: '房间不存在' }
     const p = room.players.get(playerId)
-    if (!p) return { ok: false, error: '玩家不在房间' }
+    if (!p || p.offlineAt != null) return { ok: false, error: '玩家不在房间' }
+    if (room.seats[seatVal] !== null) return { ok: false, error: '该座位已被占用' }
 
     // lobby 阶段不允许选已占座位
     if (room.phase === 'lobby') {
-      if (room.seats[seatVal] !== null) return { ok: false, error: '该座位已被占用' }
       if (p.seat !== null) room.seats[p.seat] = null
       p.seat = seatVal
       room.seats[seatVal] = playerId
@@ -233,8 +309,8 @@ export class RoomManager {
       return { ok: true }
     }
 
-    // playing 阶段：断线重连选座（仅可选 AI 空座）
-    if (room.phase === 'playing') {
+    // 中途加入者可在对局或结算期接手未保留的空座。
+    if (room.phase === 'playing' || room.phase === 'settle') {
       const coord = room.coordinator
       if (!coord) return { ok: false, error: '游戏状态异常' }
       if (p.seat !== null) return { ok: false, error: '你已有座位' }
@@ -244,6 +320,7 @@ export class RoomManager {
       room.seats[seatVal] = playerId
       coord.seatPlayers[seatVal] = playerId
       p.seat = seatVal
+      this.resumePlay(room, p)
       console.log(`[房间] ${code} ${p.name} 重连接管 → 座${seatVal}`)
 
       // 返回游戏同步数据
@@ -254,17 +331,15 @@ export class RoomManager {
     return { ok: false, error: '当前阶段不能选座' }
   }
 
-  startGame(code: string, playerId: string): {
-    ok: boolean; error?: string
-    startMessages?: Array<{ playerId: string; seed: number; level: string; matchLevels: [string, string]; banker: number; hand: Array<{ id: string; suit: string; rank: string }>; localSeat: number; seatPlayers: Array<{ playerId: string; name: string; cardCount: number } | null> }>
-    firstTurn?: { type: string; seat: number; table: null }
-    firstAiSeat?: number | null
-  } {
+  startGame(code: string, playerId: string): GameStartResult {
     const room = this.rooms.get(code)
     if (!room) return { ok: false, error: '房间不存在' }
     if (room.phase !== 'lobby') return { ok: false, error: '游戏已开始' }
+    if (room.players.keys().next().value !== playerId) return { ok: false, error: '仅房主可以开始游戏' }
 
-    // 至少2个真人已选座
+    if ([...room.players.values()].some(p => p.offlineAt != null)) return { ok: false, error: '有玩家掉线，请稍候再开局' }
+
+    // 可由一位真人开局，剩余座位由 AI 补齐。
     const seatedHumans = [...room.players.values()].filter((p) => p.seat !== null)
     if (seatedHumans.length < 1) return { ok: false, error: '至少需要1个真人就座才能开始' }
 
@@ -279,43 +354,118 @@ export class RoomManager {
       }
     }
 
-    // 座位→玩家id（null=AI）
-    const seatPlayers: (string | null)[] = room.seats.map((pid) => {
-      if (pid === null) return null  // AI
-      return pid
-    })
+    return this.beginRound(room, initMatch(), null)
+  }
 
-    const seed = Math.floor(Math.random() * 2147483647)
-    const { hands } = deal(seed)
-    const match = initMatch(0)
+  setReturnMode(code: string, playerId: string, manual: boolean): { ok: boolean; error?: string } {
+    const room = this.rooms.get(code)
+    const p = room?.players.get(playerId)
+    if (typeof manual !== 'boolean') return { ok: false, error: '无效还贡方式' }
+    if (!room?.coordinator || !p || p.seat === null || p.offlineAt != null) {
+      return { ok: false, error: '请先进入牌局' }
+    }
+    // 当前已发出的还贡邀请保持不变，选择从下一副生效。
+    p.manualReturn = manual
+    return { ok: true }
+  }
+
+  /** 默认还最小牌。仅当本副存在手选者时，才在下一副开局前多出一个限时阶段。 */
+  private beginRound(room: Room, match: MatchState, previous: Seat[] | null): GameStartResult {
+    const seatPlayers = [...(room.coordinator?.seatPlayers ?? room.seats)]
     const level = match.levels[match.banker]
-
-    // 创建协调器
-    room.coordinator = new GameCoordinator(hands, level, seed, match, seatPlayers)
+    const prepared = prepareRound(this.dealSource, level, previous)
+    const { hands, firstSeat } = prepared
+    // 只给电脑决策单独的种子，洗牌与补位使用各自的随机源。
+    const coord = new GameCoordinator(hands, level, randomInt(0x80000000), match, seatPlayers, firstSeat)
+    room.coordinator = coord
     room.phase = 'playing'
 
-    // 构造给每个真人玩家的 game_start 消息（只含自己的手牌）
-    const startMessages: Array<{ playerId: string; seed: number; level: string; matchLevels: [string, string]; banker: number; hand: Array<{ id: string; suit: string; rank: string }>; localSeat: number; seatPlayers: Array<{ playerId: string; name: string; cardCount: number } | null> }> = []
-    for (const [pid, conn] of room.players) {
-      const seat = conn.seat!
-      const handCards = hands[seat].map((c) => ({ id: c.id, suit: c.suit, rank: c.rank }))
-      const sps: Array<{ playerId: string; name: string; cardCount: number } | null> = [0, 1, 2, 3].map((s) => {
-        const spId = seatPlayers[s]
-        if (spId === null) return { playerId: '', name: s === conn.seat ? conn.name : `AI-${['南', '东', '北', '西'][s]}`, cardCount: 27 }
-        const spConn = room.players.get(spId)
-        return { playerId: spId, name: spConn?.name ?? '未知', cardCount: 27 }
+    if (prepared.tribute?.returns.length) {
+      // createRound 复制了数组，手动还贡、快照和首出必须共用同一份牌。
+      const pending = new PendingReturns({ ...prepared, hands: coord.round.hands }, level, seat => {
+        const id = coord.playerAt(seat)
+        const player = id ? room.players.get(id) : undefined
+        if (player?.manualReturn && player.offlineAt == null && player.ws.readyState === WebSocket.OPEN) return player.id
+        return undefined
       })
-      startMessages.push({ playerId: pid, seed, level, matchLevels: match.levels, banker: match.banker, hand: handCards, localSeat: seat, seatPlayers: sps })
+      if (!pending.complete) {
+        coord.returns = pending
+        pending.resume(() => this.finishReturns(room, coord))
+        for (const msg of this.dealMessages(room, coord, prepared)) {
+          const ws = room.players.get(msg.playerId)?.ws
+          if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({
+            type: 'return_prompt', ...msg, returnWindow: pending.forPlayer(msg.localSeat, msg.playerId),
+          }))
+        }
+        return { ok: true }
+      }
     }
 
-    console.log(`[房间] ${code} 游戏开始 (seed=${seed}, ${room.players.size}人)`)
-    const firstSeat = room.coordinator!.round.current
-    const firstAiSeat = room.coordinator!.isAi(firstSeat) ? firstSeat : null
-    return { ok: true, startMessages, firstTurn: { type: 'turn_notify', seat: firstSeat, table: null }, firstAiSeat }
+    return {
+      ok: true, startMessages: this.dealMessages(room, coord, prepared),
+      firstTurn: { type: 'turn_notify', seat: firstSeat, table: null },
+      firstAiSeat: coord.isAi(firstSeat) ? firstSeat : null,
+    }
+  }
+
+  private dealMessages(room: Room, coord: GameCoordinator, prepared: DealNotice) {
+    const { seatPlayers, level, match } = coord
+    const { hands } = coord.round
+    const participants = seatPlayers.map((pid, seat) => ({
+      playerId: pid ?? '',
+      name: pid ? (room.players.get(pid)?.name ?? '未知') : `AI-${['南', '东', '北', '西'][seat]}`,
+      cardCount: hands[seat].length,
+    }))
+    // 正式开局才公开进还贡。展示只需花色和点数，不发送实体牌号或预选还牌。
+    const tribute = !coord.returns && prepared.tribute?.returns.length
+      ? [...prepared.tribute.transfers, ...prepared.tribute.returns].map(({ from, to, card }) =>
+        ({ from, to, card: { suit: card.suit, rank: card.rank } }))
+      : undefined
+    const startMessages: NonNullable<GameStartResult['startMessages']> = []
+    for (const [pid, conn] of room.players) {
+      const seat = conn.seat
+      if (seat === null || coord.playerAt(seat) !== pid) continue
+      // 保留旧客户端所需字段，但不向客户端分发可重放整副牌的种子。
+      startMessages.push({
+        playerId: pid, seed: 0, level, matchLevels: match.levels, banker: match.banker,
+        hand: hands[seat].slice(), localSeat: seat, seatPlayers: participants,
+        manualReturn: conn.manualReturn ?? false, tribute,
+        openingNotice: coord.returns ? undefined : openingNotice(prepared, seat),
+      })
+    }
+    return startMessages
+  }
+
+  private finishReturns(room: Room, coord: GameCoordinator): void {
+    const pending = coord.returns
+    if (!pending || room.coordinator !== coord || this.rooms.get(room.code) !== room) return
+    pending.finish()
+    coord.returns = undefined
+    this.publishRound(room, this.dealMessages(room, coord, pending.deal))
+  }
+
+  private publishRound(room: Room, messages: NonNullable<GameStartResult['startMessages']>): void {
+    for (const msg of messages) {
+      const ws = room.players.get(msg.playerId)?.ws
+      if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'game_start', ...msg }))
+    }
+    this.scheduleFirstTurn(room.code)
+  }
+
+  private settleRound(room: Room, coord: GameCoordinator) {
+    const finished = coord.round.finished
+    coord.previousWinningLevel = coord.match.levels[teamOf(finished[0])]
+    coord.match = applyRoundResult(coord.match, finished)
+    coord.lastFinished = [...finished]
+    const isDouble = teamOf(finished[0]) === teamOf(finished[1])
+    const tributePreview = coord.match.winner !== null ? '' : isDouble ? '下局双贡' : '下局由末游向头游进贡'
+    room.phase = 'settle'
+    this.scheduleNextRound(room.code)
+    return { type: 'round_end', finished, match: coord.match, tributePreview }
   }
 
   handleAction(code: string, playerId: string, rawAction: Record<string, unknown>): {
-    ok: boolean; error?: string; broadcast?: Array<Record<string, unknown>>; turnNotify?: Record<string, unknown>; nextAiSeat?: number | null
+    ok: boolean; error?: string; broadcast?: Array<Record<string, unknown>>; turnNotify?: Record<string, unknown>; nextAiSeat?: Seat | null
   } {
     const room = this.rooms.get(code)
     if (!room || !room.coordinator) return { ok: false, error: '游戏未开始' }
@@ -323,10 +473,20 @@ export class RoomManager {
 
     const coord = room.coordinator
     const p = room.players.get(playerId)
-    if (!p || p.seat === null) return { ok: false, error: '玩家未就座' }
+    if (!p || p.offlineAt != null || p.seat === null) return { ok: false, error: '玩家未就座' }
 
-    const action = rawAction as unknown as PlayerAction
-    action.seat = p.seat // 服务端强制指定seat，防止伪造
+    if (!rawAction || typeof rawAction !== 'object') return { ok: false, error: '无效动作' }
+    if (rawAction.kind === 'tributeReturn') {
+      const pending = coord.returns
+      if (!pending || coord.playerAt(p.seat) !== playerId) return { ok: false, error: '当前无需还贡' }
+      const error = pending.submit(p.seat, playerId, rawAction)
+      if (error) return { ok: false, error }
+      if (p.ws.readyState === WebSocket.OPEN) p.ws.send(JSON.stringify({ type: 'return_ack', offerId: pending.id }))
+      if (pending.complete) this.finishReturns(room, coord)
+      return { ok: true }
+    }
+    if (coord.returns) return { ok: false, error: '请稍候，正在还贡' }
+    const action = { ...rawAction, seat: p.seat } as PlayerAction
 
     // 校验轮次
     if (coord.round.current !== p.seat) return { ok: false, error: '还没轮到你' }
@@ -334,6 +494,10 @@ export class RoomManager {
     // 应用动作
     const r = coord.applyAction(action)
     if (!r.ok) return { ok: false, error: r.error }
+
+    // 重新连接的玩家可能在发牌动画计时结束前完成首出，避免旧计时器覆盖新轮次。
+    if (room.initialTimer) clearTimeout(room.initialTimer)
+    room.initialTimer = undefined
 
     // 广播给所有客户端
     const broadcast: Array<Record<string, unknown>> = [{ type: 'action_broadcast', action }]
@@ -344,28 +508,8 @@ export class RoomManager {
 
     // 检查是否本轮结束
     if (round.over) {
-      // 结算
-      const finished = round.finished
-      coord.match = applyRoundResult(coord.match, finished)
-      coord.level = coord.match.levels[coord.match.banker] // 同步级别
-      coord.lastFinished = [...finished]
-      const winT = teamOf(finished[0])
-      const losers = finished.filter((s) => teamOf(s) !== winT)
-      const isDouble = teamOf(finished[2]) !== winT && teamOf(finished[3]) !== winT
-      let tributePreview = ''
-      if (!coord.match.winner) {
-        if (isDouble) tributePreview = '下局双贡'
-        else tributePreview = `下局进贡：输家→头游`
-      }
-      broadcast.push({
-        type: 'round_end',
-        finished: round.finished,
-        match: coord.match,
-        tributePreview,
-      })
-      room.phase = 'settle'
-      this.scheduleNextRound(code)
-      return { ok: true, broadcast, turnNotify: { type: 'turn_notify', seat: -1, table: null } }
+      broadcast.push(this.settleRound(room, coord))
+      return { ok: true, broadcast }
     }
 
     // 发送 turn_notify
@@ -378,12 +522,13 @@ export class RoomManager {
     const room = this.rooms.get(code)
     if (!room || !room.coordinator) return
     const coord = room.coordinator
-    if (!coord.isAi(seat)) return
+    if (room.phase !== 'playing' || coord.returns || !this.hasOnlineSeats(room) || room.aiTimer) return
+    if (!coord.isAi(seat) || coord.round.current !== seat) return
 
-    // AI 延迟 700ms 模拟思考时间
+    // 断线接管额外等待，执行前确认该座位尚未由真人接回。
     room.aiTimer = setTimeout(() => {
       room.aiTimer = null
-      if (!room.coordinator || room.coordinator !== coord) return
+      if (room.coordinator !== coord || !coord.isAi(seat) || !this.hasOnlineSeats(room)) return
       if (coord.round.current !== seat) return
       if (coord.round.over) return
 
@@ -395,7 +540,7 @@ export class RoomManager {
 
       // 广播 AI 动作 + turn_notify
       const round = coord.round
-      for (const [pid, conn] of room.players) {
+      for (const conn of room.players.values()) {
         if (conn.ws.readyState === WebSocket.OPEN) {
           conn.ws.send(JSON.stringify({ type: 'action_broadcast', action }))
         }
@@ -404,19 +549,10 @@ export class RoomManager {
       // 推进回合：核心 play/pass 已正确设置 round.current（含接风），勿覆盖
 
       if (round.over) {
-        const finished = round.finished
-        coord.match = applyRoundResult(coord.match, finished)
-        coord.level = coord.match.levels[coord.match.banker]
-        coord.lastFinished = [...finished]
-        room.phase = 'settle'
-        for (const [, conn] of room.players) {
-          if (conn.ws.readyState === WebSocket.OPEN) {
-            conn.ws.send(JSON.stringify({
-              type: 'round_end', finished, match: coord.match, tributePreview: '',
-            }))
-          }
+        const message = JSON.stringify(this.settleRound(room, coord))
+        for (const conn of room.players.values()) {
+          if (conn.ws.readyState === WebSocket.OPEN) conn.ws.send(message)
         }
-        this.scheduleNextRound(code)
       } else {
         // 发送 turn_notify
         const turnNotify = JSON.stringify({ type: 'turn_notify', seat: round.current, table: round.table })
@@ -428,88 +564,43 @@ export class RoomManager {
           this.scheduleAiTurn(code, round.current)
         }
       }
-    }, 700)
+    }, this.aiDelay(room, seat))
   }
 
-  // ── 断线接管 ──
-  handleDisconnect(code: string, playerId: string): { seat: Seat; name: string } | null {
+  // 开局与下一副共用同一份延时逻辑。重连或提前出牌后不能覆盖新轮次。
+  scheduleFirstTurn(code: string): void {
     const room = this.rooms.get(code)
-    if (!room || !room.coordinator) return null
-    if (room.phase !== 'playing') return null
-    const p = room.players.get(playerId)
-    if (!p || p.seat === null) return null
-    const seat = p.seat
-    const name = p.name
-    // 将该座位标记为 AI
-    room.coordinator.seatPlayers[seat] = null
-    return { seat, name }
+    const coord = room?.coordinator
+    if (!room || !coord || coord.returns || room.initialTimer) return
+    // 只给本次收到 game_start 的连接补发首手。新连接的 game_sync 已包含牌权，
+    // 再收到同一 turn_notify 会在出牌回执抵达前重复开放操作。
+    const openingSockets = new Set([...room.players.values()]
+      .filter(p => p.seat !== null && coord.playerAt(p.seat) === p.id)
+      .map(p => p.ws))
+    room.initialTimer = setTimeout(() => {
+      room.initialTimer = undefined
+      if (room.coordinator !== coord || room.phase !== 'playing' || !this.hasOnlineSeats(room)) return
+      const round = coord.round
+      if (round.hands.some(h => h.length !== 27)) return
+      const msg = JSON.stringify({ type: 'turn_notify', seat: round.current, table: round.table })
+      for (const p of room.players.values()) {
+        if (openingSockets.has(p.ws) && p.ws.readyState === WebSocket.OPEN) p.ws.send(msg)
+      }
+      if (coord.isAi(round.current)) this.scheduleAiTurn(code, round.current)
+    }, 1200)
   }
 
   // ── 下一局 ──
-  restartRound(code: string): {
-    ok: boolean; error?: string
-    startMessages?: Array<Record<string, unknown>>
-    firstTurn?: Record<string, unknown>
-    firstAiSeat?: number | null
-  } {
+  restartRound(code: string): GameStartResult {
     const room = this.rooms.get(code)
-    if (!room || !room.coordinator) return { ok: false, error: '无活跃游戏' }
+    if (!room?.coordinator) return { ok: false, error: '无活跃游戏' }
     if (room.phase !== 'settle') return { ok: false, error: '当前不在结算状态' }
-
-    const coord = room.coordinator
-    const lastFinished = coord.lastFinished
+    const { match, lastFinished } = room.coordinator
     if (!lastFinished) return { ok: false, error: '无上局结果' }
-
-    // 检查是否整场结束
-    if (coord.match.winner !== null) {
-      coord.match = initMatch(0)
-      coord.lastFinished = null
-    }
-
-    // 计算进贡
-    const newSeed = Math.floor(Math.random() * 2147483647)
-    const { hands } = deal(newSeed)
-    const trib = lastFinished ? computeTribute(lastFinished, hands, coord.level) : null
-
-    // 自动进贡还贡
-    if (trib && !trib.kang) {
-      for (const t of trib.transfers) {
-        moveCard(hands, t.from, t.to, t.card)
-      }
-      for (const r of trib.returns) {
-        // 自动还贡：AI 和 真人都自动还（简化）
-        moveCard(hands, r.from, r.to, r.card)
-      }
-    }
-
-    const firstSeat = trib && !trib.kang ? biggestPayer(trib.transfers, coord.level) : (lastFinished?.[0] ?? 0)
-
-    // 创建新协调器
-    const newLevel = coord.match.levels[coord.match.banker]
-    const newCoord = new GameCoordinator(hands, newLevel, newSeed, coord.match, coord.seatPlayers)
-    newCoord.lastFinished = lastFinished
-    newCoord.round = createRound(hands as unknown as Array<Array<import('../src/core/cards').Card>>, newLevel, firstSeat)
-
-    room.coordinator = newCoord
-    room.phase = 'playing'
-
-    // 构造 startMessages
-    const startMessages: Array<Record<string, unknown>> = []
-    for (const [pid, conn] of room.players) {
-      const seat = conn.seat!
-      const handCards = hands[seat].map((c) => ({ id: c.id, suit: c.suit, rank: c.rank }))
-      const sps: Array<{ playerId: string; name: string; cardCount: number } | null> = [0, 1, 2, 3].map((s) => {
-        const spId = newCoord.seatPlayers[s]
-        if (spId === null) return { playerId: '', name: conn.seat === s ? conn.name : `AI-${['南', '东', '北', '西'][s]}`, cardCount: hands[s].length }
-        const spConn = room.players.get(spId)
-        return { playerId: spId, name: spConn?.name ?? '未知', cardCount: hands[s].length }
-      })
-      startMessages.push({ playerId: pid, seed: newSeed, level: newCoord.level, matchLevels: newCoord.match.levels, banker: newCoord.match.banker, hand: handCards, localSeat: seat, seatPlayers: sps })
-    }
-
-    const firstSeatVal = newCoord.round.current
-    const firstAiSeat = newCoord.isAi(firstSeatVal) ? firstSeatVal : null
-    return { ok: true, startMessages, firstTurn: { type: 'turn_notify', seat: firstSeatVal, table: null }, firstAiSeat }
+    // 过 A 后开启全新一场，不能把旧场名次带入新场进贡。
+    return match.winner !== null
+      ? this.beginRound(room, initMatch(), null)
+      : this.beginRound(room, match, lastFinished)
   }
 
   // ── 查询 ──
@@ -517,13 +608,14 @@ export class RoomManager {
     return this.rooms.get(code)?.players.get(playerId)?.ws
   }
 
-  getRoomInfo(code: string): { players: PlayerInfo[]; seats: (string | null)[]; playerIds: string[] } | null {
+  getRoomInfo(code: string): { players: PlayerInfo[]; seats: (string | null)[]; playerIds: string[]; playing: boolean } | null {
     const room = this.rooms.get(code)
     if (!room) return null
     return {
       players: this.playerList(room),
       seats: room.seats,
       playerIds: [...room.players.keys()],
+      playing: room.phase !== 'lobby',
     }
   }
 
@@ -535,22 +627,34 @@ export class RoomManager {
     if (!p || p.seat === null) return null
 
     const seat = p.seat
+    // 旧端没有保座凭证，也未设置过还贡方式。它只看 currentTurn 决定是否开放出牌。
+    // 手选期间让它等待仍需还贡的一家，不改核心首出权或新版快照。
+    const legacyWaitingSeat = !p.resumeToken && p.manualReturn === undefined ? coord.returns?.waitingSeat : undefined
     const handCards = coord.round.hands[seat].map((c) => ({ id: c.id, suit: c.suit, rank: c.rank }))
     const sps: Array<{ playerId: string; name: string; cardCount: number } | null> = [0, 1, 2, 3].map((s) => {
       const spId = coord.seatPlayers[s]
-      if (spId === null) return { playerId: '', name: `AI-${['南', '东', '北', '西'][s]}`, cardCount: coord.round.hands[s].length }
+      if (spId === null) {
+        const reserved = room.seats[s]
+        const name = reserved && room.players.get(reserved)?.name
+        return { playerId: '', name: name || `AI-${['南', '东', '北', '西'][s]}`, cardCount: coord.round.hands[s].length }
+      }
       const spConn = room.players.get(spId)
       return { playerId: spId, name: spConn?.name ?? '未知', cardCount: coord.round.hands[s].length }
     })
 
     return {
       localSeat: seat,
+      manualReturn: p.manualReturn ?? false,
+      returnWindow: coord.returns?.forPlayer(seat, playerId),
       level: coord.level,
       matchLevels: coord.match.levels,
       banker: coord.match.banker,
       hand: handCards,
       seatPlayers: sps,
-      currentTurn: coord.round.current,
+      currentTurn: legacyWaitingSeat ?? coord.round.current,
+      settling: room.phase === 'settle',
+      settlement: room.phase === 'settle' && coord.previousWinningLevel
+        ? { previous: coord.previousWinningLevel, match: coord.match } : undefined,
       table: coord.round.table,
       handCounts: coord.round.hands.map((h) => h.length),
       finished: coord.round.finished,
@@ -562,7 +666,7 @@ export class RoomManager {
 
   // ── 内部 ──
   private playerList(room: Room): PlayerInfo[] {
-    return [...room.players.values()].map((p) => ({ id: p.id, name: p.name, seat: p.seat }))
+    return [...room.players.values()].map((p) => ({ id: p.id, name: p.name, seat: p.seat, offline: p.offlineAt != null }))
   }
 
   scheduleNextRound(code: string): void {
@@ -574,31 +678,22 @@ export class RoomManager {
       room.aiTimer = null
       const r = this.restartRound(code)
       if (!r.ok) { console.error(`[房间] ${code} 重启失败: ${r.error}`); return }
-      // 发送 game_start
-      for (const sm of r.startMessages!) {
-        const client = this.getClient(code, sm.playerId as string)
-        if (client && client.readyState === WebSocket.OPEN) {
-          client.send(JSON.stringify({ type: 'game_start', ...sm }))
-        }
-      }
-      // 延迟发送 turn_notify（等客户端发牌动画完成，避免 setPlayable 灰化竞态）
-      if (r.firstTurn) {
-        const ft = r.firstTurn
-        setTimeout(() => {
-          for (const [, conn] of room.players) {
-            if (conn.ws.readyState === WebSocket.OPEN) conn.ws.send(JSON.stringify(ft))
-          }
-        }, 1200)
-      }
-      // 延迟触发 AI
-      if (r.firstAiSeat !== null && r.firstAiSeat !== undefined) {
-        const aiSeat = r.firstAiSeat as Seat
-        setTimeout(() => this.scheduleAiTurn(code, aiSeat), 1200)
-      }
+      if (r.startMessages) this.publishRound(room, r.startMessages)
     }, 5000)
   }
 
-  private cleanupRoom(room: Room): void {
-    if (room.aiTimer) { clearTimeout(room.aiTimer); room.aiTimer = null }
+  private removeRoom(room: Room): void {
+    room.coordinator?.returns?.pause()
+    if (room.aiTimer) clearTimeout(room.aiTimer)
+    if (room.initialTimer) clearTimeout(room.initialTimer)
+    if (room.idleTimer) clearTimeout(room.idleTimer)
+    for (const p of room.players.values()) {
+      if (p.releaseTimer) clearTimeout(p.releaseTimer)
+    }
+    this.rooms.delete(room.code)
+  }
+
+  dispose(): void {
+    for (const room of this.rooms.values()) this.removeRoom(room)
   }
 }

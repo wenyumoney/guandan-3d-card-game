@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest'
 import { generateMoves, generateBeating, playableCardIds, type Move } from './moves'
 import { getCombos, type Combo, type ComboType } from './combos'
-import { type Card } from './cards'
+import { LEVEL_POWER, type Card } from './cards'
 
 let seq = 0
 const C = (suit: Card['suit'], rank: Card['rank']): Card => ({ id: `${suit}-${rank}-${seq++}`, suit, rank })
@@ -26,6 +26,37 @@ describe('着法生成 generateMoves', () => {
   it('逢人配组对：S7 + 逢人配 → 对7', () => {
     const ms = generateMoves([C('S', '7'), C('H', '2')], '2') // 级数2，H2 逢人配
     expect(has(ms, 'pair', 7, 2)).toBe(true)
+  })
+  it('双配可作级对压对A，也能给三同张带对', () => {
+    const pair = [C('H', '2'), C('H', '2')]
+    const table = cb('pair', 14, 2)
+    expect(generateBeating(pair, '2', table)).toEqual([{ cards: pair, combo: cb('pair', LEVEL_POWER, 2) }])
+    expect(playableCardIds(pair, '2', table)).toEqual(new Set(pair.map((c) => c.id)))
+    const moves = generateMoves([C('S', '8'), C('D', '8'), C('C', '8'), ...pair], '2')
+    expect(has(moves, 'triple_pair', 8)).toBe(true)
+    expect(has(moves, 'bomb', 8, 5)).toBe(true)
+  })
+
+  it('级牌三带双配可用于跟牌，另有同点天然对子时不重复提示相同声明', () => {
+    const hand = [C('S', '7'), C('C', '7'), C('D', '7'), C('H', '7'), C('H', '7')]
+    const table = cb('triple_pair', 14, 5)
+    const moves = generateBeating(hand, '7', table)
+    expect(has(moves, 'triple_pair', LEVEL_POWER)).toBe(true)
+    expect(has(moves, 'bomb', LEVEL_POWER, 5)).toBe(true)
+    expect(playableCardIds(hand, '7', table)).toEqual(new Set(hand.map(c => c.id)))
+    const withPair = generateBeating([...hand, C('S', '2'), C('D', '2')], '7', table)
+    const hints = withPair.filter(m => m.combo.type === 'triple_pair')
+    expect(hints).toHaveLength(1)
+    expect(hints[0].cards.slice(3).map(c => c.rank)).toEqual(['2', '2'])
+  })
+
+  it('三张用了配时，分别保留不同的可带对子', () => {
+    const hand = [C('S', 'J'), C('C', 'J'), C('H', '2'), C('S', '3'), C('D', '3'), C('S', '8'), C('D', '8')]
+    const table = cb('triple_pair', 10, 5)
+    const moves = generateBeating(hand, '2', table)
+    expect(moves).toHaveLength(2)
+    expect(moves.map((m) => m.cards[3].rank).sort()).toEqual(['3', '8'])
+    expect(playableCardIds(hand, '2', table)).toEqual(new Set(hand.map((c) => c.id)))
   })
 
   it('顺子 34567', () => {
@@ -56,6 +87,15 @@ describe('着法生成 generateMoves', () => {
     expect(has(sf, 'straight_flush', 7, 5)).toBe(true)
     const jb = generateMoves([C('JOKER', 'sj'), C('JOKER', 'sj'), C('JOKER', 'bj'), C('JOKER', 'bj')], '2')
     expect(has(jb, 'joker_bomb')).toBe(true)
+  })
+  it('贪心先取到同花顺时仍能发现普通顺子', () => {
+    const flush = (['3', '4', '5', '6', '7'] as const).map((r) => C('S', r))
+    expect(has(generateMoves(flush, '2'), 'straight', 7)).toBe(false)
+    for (const extra of [C('D', '5'), C('H', '2')]) {
+      const moves = generateMoves([...flush, extra], '2')
+      expect(has(moves, 'straight_flush', 7)).toBe(true)
+      expect(moves.find((m) => m.combo.type === 'straight' && m.combo.rank === 7)?.cards).toContain(extra)
+    }
   })
 
   it('三带二 777+99', () => {

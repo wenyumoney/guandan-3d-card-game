@@ -1,8 +1,10 @@
 import { describe, it, expect } from 'vitest'
 import {
-  levelGain, advanceLevel, initMatch, applyRoundResult, computeTribute,
+  levelGain, advanceLevel, initMatch, applyRoundResult, computeTribute, prepareRound,
+  moveCard, returnChoices, DEFAULT_SCORING,
 } from './scoring'
 import { type Card } from './cards'
+import { deal, type Seat } from './deal'
 
 const C = (suit: Card['suit'], rank: Card['rank'], t = ''): Card => ({ id: `${suit}-${rank}-${t}`, suit, rank })
 
@@ -24,10 +26,27 @@ describe('applyRoundResult 升级/过A/降级', () => {
     expect(m.banker).toBe(0)
     expect(m.winner).toBeNull()
   })
-  it('过A圆满：打A方拿头游即胜', () => {
+  it('打本方 A，拿头游且搭档二游或三游才过 A', () => {
     const start = { levels: ['A', '5'] as ['A', '5'], banker: 0 as const, aFails: [0, 0] as [number, number], winner: null }
     const m = applyRoundResult(start, [0, 2, 1, 3])
     expect(m.winner).toBe(0)
+    expect(applyRoundResult(start, [2, 1, 0, 3]).winner).toBe(0)
+    const failed = applyRoundResult(start, [0, 1, 3, 2])
+    expect(failed.winner).toBeNull()
+    expect(failed.banker).toBe(0)
+    expect(failed.levels[0]).toBe('A')
+    expect(failed.aFails[0]).toBe(1)
+  })
+  it('升级到 A、反抢对方的级牌，包括双方同为 A，都不能直接过 A', () => {
+    const m = initMatch()
+    m.levels = ['K', 'A']
+    const next = applyRoundResult(m, [0, 2, 3, 1])
+    expect(next.levels).toEqual(['A', 'A'])
+    expect(next.winner).toBeNull()
+    const steal = applyRoundResult(next, [1, 3, 0, 2])
+    expect(steal.winner).toBeNull()
+    expect(steal.banker).toBe(1)
+    expect(applyRoundResult(steal, [1, 2, 3, 0]).winner).toBe(1)
   })
   it('庄家在A被翻盘：记一次失败，未到阈值不降', () => {
     const start = { levels: ['A', 'K'] as ['A', 'K'], banker: 0 as const, aFails: [0, 0] as [number, number], winner: null }
@@ -36,9 +55,10 @@ describe('applyRoundResult 升级/过A/降级', () => {
     expect(m.levels[0]).toBe('A')
     expect(m.winner).toBeNull()
   })
-  it('打A失败累计到3次降回K', () => {
+  it('标准玩法打 A 失败不降级，旧版三次降 K 仅在显式配置时启用', () => {
     const start = { levels: ['A', 'Q'] as ['A', 'Q'], banker: 0 as const, aFails: [2, 0] as [number, number], winner: null }
-    const m = applyRoundResult(start, [1, 3, 0, 2])
+    expect(applyRoundResult(start, [1, 3, 0, 2]).levels[0]).toBe('A')
+    const m = applyRoundResult(start, [1, 3, 0, 2], { ...DEFAULT_SCORING, maxAFails: 3 })
     expect(m.levels[0]).toBe('K')
     expect(m.aFails[0]).toBe(0)
   })
@@ -90,7 +110,7 @@ describe('进贡 computeTribute', () => {
     expect(r.transfers).toHaveLength(0)
   })
 
-  it('单贡：非双下时败方名次最差者向头游进贡', () => {
+  it('单贡：非双下时由下游向头游进贡', () => {
     // finished [0,1,2,3]：team0 头游(seat0)+三游(seat2)，败方 seat1、seat3；末游 seat3 进贡
     const r = computeTribute([0, 1, 2, 3], base(), '2')
     expect(r.double).toBe(false)
@@ -105,5 +125,64 @@ describe('进贡 computeTribute', () => {
     h[3] = [C('JOKER', 'bj', 'a'), C('JOKER', 'bj', 'b'), C('S', '6', '3')]
     const r = computeTribute([0, 1, 2, 3], h, '2')
     expect(r.kang).toBe(true)
+  })
+
+  it('头末同队也须进贡，红桃级牌不能作为贡牌', () => {
+    const h = base()
+    h[2] = [C('H', '7'), C('D', 'A'), C('S', 'K')]
+    const r = computeTribute([0, 1, 3, 2], h, '7')
+    expect(r.transfers).toEqual([{ from: 2, to: 0, card: C('D', 'A') }])
+    expect(r.returns[0]).toMatchObject({ from: 0, to: 2 })
+    h[2] = [C('JOKER', 'bj', '1'), C('JOKER', 'bj', '2')]
+    expect(computeTribute([0, 1, 3, 2], h, '7').kang).toBe(true)
+  })
+
+  it('双贡等大，不分花色/余牌多少，顺时针贡还，头游的下家先出', () => {
+    const h = base()
+    h[1] = [C('C', 'K')]
+    const r = computeTribute([0, 2, 3, 1], h, '2')
+    expect(r.transfers.map((t) => [t.from, t.to])).toEqual([[1, 0], [3, 2]])
+    expect(r.returns.map((t) => [t.from, t.to])).toEqual([[0, 1], [2, 3]])
+    h[2] = [C('D', '9')]
+    expect(computeTribute([3, 1, 2, 0], h, '2').transfers[0].from).toBe(0)
+  })
+
+  it('还牌按牌力，级牌高于 A，全大只可还并列最小者', () => {
+    const low = [C('H', '5'), C('S', '5'), C('C', '10'), C('D', '3'), C('S', 'K')]
+    expect(returnChoices(low, '5')).toEqual([low[2], low[3]])
+    const high = [C('JOKER', 'sj'), C('H', '10'), C('S', 'A'), C('C', 'J'), C('D', 'J')]
+    expect(returnChoices(high, '10')).toEqual(high.slice(3))
+  })
+})
+
+describe('单机/联机发牌、首领与还牌', () => {
+  it('手动还牌限定在原手牌，按自动建议还牌后与联机相同，每家仍有 27 张', () => {
+    let seenKang = false
+    let seenManual = false
+    for (const previous of [[0, 2, 1, 3], [0, 1, 3, 2], [2, 0, 3, 1]] as Seat[][]) {
+      for (let seed = 1; seed <= 48; seed++) {
+        const auto = prepareRound(seed, '4', previous)
+        const { hands, firstSeat, tribute, pending } = prepareRound(seed, '4', previous, 0)
+        expect(firstSeat).toBe(auto.firstSeat)
+        if (tribute!.kang) {
+          seenKang = true
+          expect(firstSeat).toBe(previous[0])
+          expect(pending).toBeNull()
+        } else {
+          seenManual = true
+          expect(firstSeat).toBe(tribute!.transfers.find((t) => t.to === previous[0])!.from)
+          const returned = tribute!.returns.find((t) => t.from === 0)!
+          expect(pending!.to).toBe(returned.to)
+          expect(pending!.choices).toEqual(returnChoices(deal(seed, previous).hands[0], '4'))
+          expect(pending!.choices).toContainEqual(returned.card)
+          expect(hands[0].length).toBe(28)
+          moveCard(hands, 0, pending!.to, returned.card)
+        }
+        expect(hands.map((h) => h.length)).toEqual([27, 27, 27, 27])
+        expect(new Set(hands.flat().map((c) => c.id)).size).toBe(108)
+        expect(hands.map((h) => h.map((c) => c.id))).toEqual(auto.hands.map((h) => h.map((c) => c.id)))
+      }
+    }
+    expect(seenKang && seenManual).toBe(true)
   })
 })

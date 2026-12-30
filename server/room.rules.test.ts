@@ -4,14 +4,77 @@
 //   2) 顺风：走完牌后对手不压 → 牌权顺给队友（旧代码 handleAction 用 findNextActive
 //      覆盖 round.current，丢掉核心 pass() 的接风结果）。
 import { describe, it, expect } from 'vitest'
-import { biggestPayer, GameCoordinator } from './room'
+import type { WebSocket } from 'ws'
+import { biggestPayer, GameCoordinator, RoomManager } from './room'
 import { initMatch } from '../src/core/scoring'
-import type { Card } from '../src/core/cards'
-import type { Seat } from '../src/core/deal'
+import { singlePower, type Card } from '../src/core/cards'
+import { SEATS, type Seat } from '../src/core/deal'
 import type { Combo } from '../src/core/combos'
 
 const C = (suit: Card['suit'], rank: Card['rank'], tag = ''): Card => ({ id: tag ? `${suit}-${rank}-${tag}` : `${suit}-${rank}`, suit, rank })
 const single = (rank: number): Combo => ({ type: 'single', rank, length: 1 })
+
+describe('联机规则与结算', () => {
+  it('一张物理牌不能重复组对，未通过校验的出牌不进入重连记录，收牌后清空记录', () => {
+    const coord = new GameCoordinator([
+      [C('S', '5'), C('D', '4')], [C('S', '6')], [C('S', '7')], [C('S', '8')],
+    ], '2', 1, initMatch(0), [null, null, null, null])
+    const pair: Combo = { type: 'pair', rank: 5, length: 2 }
+    expect(coord.applyAction({ kind: 'play', seat: 0, cardIds: ['S-5', 'S-5'], combo: pair }).ok).toBe(false)
+    expect(coord.trickPlays).toEqual([])
+    expect(coord.applyAction({ kind: 'play', seat: 0, cardIds: ['S-5'], combo: single(5) }).ok).toBe(true)
+    expect(coord.trickPlays).toHaveLength(1)
+    for (const seat of [1, 2, 3] as Seat[]) expect(coord.applyAction({ kind: 'pass', seat }).ok).toBe(true)
+    expect(coord.trickPlays).toEqual([])
+  })
+
+  it('四人连打五副，从 2 升到 A 再过 A，新一场恢复翻牌而不继承旧贡牌', () => {
+    // 仅为本次回归固定种子。首副翻出红桃 4 归南家，后续各副均双下抗贡。
+    const rooms = new RoomManager(5)
+    const ws = {} as WebSocket
+    const { roomCode, playerId } = rooms.createRoom('南', ws)
+    const ids = [playerId, ...['东', '北', '西'].map((name) => rooms.joinRoom(roomCode, name, ws).playerId!)]
+    for (const seat of SEATS) expect(rooms.selectSeat(roomCode, ids[seat], seat).ok).toBe(true)
+    expect(rooms.startGame(roomCode, ids[1]).ok).toBe(false)
+    try {
+      let start = rooms.startGame(roomCode, playerId)
+      for (const level of ['2', '5', '8', 'J', 'A'] as const) {
+        expect(start.firstTurn?.seat).toBe(0)
+        const messages = start.startMessages!
+        expect(messages).toHaveLength(4)
+        expect(messages[0].openingNotice).toContain(level === '2' ? '翻到' : '抗贡')
+        expect(messages[0].level).toBe(level)
+        expect(messages[0].seed).toBe(0)
+        const hands = messages.map((m) => m.hand.slice() as Card[])
+        let turn = start.firstTurn!.seat
+        let lead = true
+        let end: Record<string, unknown> | undefined
+        // 每圈只有领出人出单张，其余人都过。南家出完后北家借风，形成双下。
+        for (let i = 0; i < 216 && !end; i++) {
+          const card = lead ? hands[turn].shift()! : null
+          const result = rooms.handleAction(roomCode, ids[turn], card
+            ? { kind: 'play', cardIds: [card.id], combo: single(singlePower(card, level)) }
+            : { kind: 'pass' })
+          expect(result.ok).toBe(true)
+          end = result.broadcast?.find((m) => m.type === 'round_end')
+          if (result.turnNotify) {
+            turn = result.turnNotify.seat as Seat
+            lead = result.turnNotify.table === null
+          }
+        }
+        expect(end).toMatchObject({ match: { winner: level === 'A' ? 0 : null } })
+        expect(end!.tributePreview).toBe(level === 'A' ? '' : '下局双贡')
+        expect(rooms.getGameSyncData(roomCode, ids[2])?.settlement).toEqual({ previous: level, match: end!.match })
+        start = rooms.restartRound(roomCode)
+      }
+      expect(start.startMessages![0].matchLevels).toEqual(['2', '2'])
+      expect(start.startMessages![0].openingNotice).toContain('翻到')
+      expect(rooms.getGameSyncData(roomCode, playerId)?.settlement).toBeUndefined()
+    } finally {
+      rooms.dispose()
+    }
+  })
+})
 
 describe('上贡：biggestPayer 进贡先出者（级牌水平 bug 回归）', () => {
   it('打5级时，级牌5(16)压过K(13) → 座0先出', () => {

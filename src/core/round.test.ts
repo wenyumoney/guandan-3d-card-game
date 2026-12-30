@@ -72,6 +72,21 @@ describe('双下即终局：同队两人先出完立即结束', () => {
 })
 
 describe('收牌权：全过回到收牌方自由领出', () => {
+  it('过牌后有人继续加压，下一次轮到该家仍可出牌', () => {
+    const s = mkRound([
+      [C('S', '3'), C('H', '3')], [C('S', '9')], [C('S', '6'), C('H', '6')], [C('S', '4')],
+    ])
+    expect(play(s, 0, [C('S', '3')], single(3)).ok).toBe(true)
+    expect(pass(s, 1).ok).toBe(true)
+    expect(play(s, 2, [C('S', '6')], single(6)).ok).toBe(true)
+    expect(pass(s, 3).ok).toBe(true)
+    expect(pass(s, 0).ok).toBe(true)
+    expect(s.current).toBe(1)
+    expect(s.table).toEqual(single(6))
+    expect(play(s, 1, [C('S', '9')], single(9)).ok).toBe(true)
+    expect(s.finished).toEqual([1])
+  })
+
   it('leader 仍有牌时重获自由领出', () => {
     const s = mkRound(
       [
@@ -103,6 +118,14 @@ describe('非法出牌拒绝', () => {
     const r = validatePlay(s, 0, [C('S', 'K')], single(13))
     expect(r.ok).toBe(false)
     expect(r.reason).toContain('不在手中')
+  })
+  it('同一实体不能当作两张，且牌点、声明长度必须符合手牌', () => {
+    const s = mkRound(hands())
+    const c = s.hands[0][0]
+    expect(play(s, 0, [c, c], { type: 'pair', length: 2, rank: 5 }).ok).toBe(false)
+    expect(play(s, 0, [{ ...c, rank: 'K' }], single(13)).ok).toBe(false)
+    expect(play(s, 0, [c], { ...single(5), length: 2 }).ok).toBe(false)
+    expect(s).toEqual(mkRound(hands()))
   })
   it('压不过桌面牌', () => {
     const s = mkRound(hands(), 0)

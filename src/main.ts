@@ -1,268 +1,435 @@
 import './styles.css'
+import './teahouse.css'
 import * as THREE from 'three'
-import { createRenderer } from './render/Renderer'
+import { createRenderer, type RenderContext } from './render/Renderer'
+import { offerGraphicsRetry, watchGraphics } from './ui/GraphicsStatus'
 import { CARD_W, CARD_H } from './render/CardMesh'
 import { createTable } from './render/Table'
 import { createHandView } from './render/HandView'
 import { createEffects } from './render/effects'
 import { createAvatarView } from './render/AvatarView'
+import { canvasPoint } from './render/pointer'
 import { createHud } from './ui/Hud'
+import { soundIcon, rainIcon } from './ui/icons'
 import { createMenu } from './ui/Menu'
+import { showTableShortcut } from './ui/TableShortcut'
+import { openGallery } from './ui/GuardianGallery'
 import { createLobby } from './ui/Lobby'
 import { ClientTransport } from './net/ClientTransport'
 import type { Seat } from './core/deal'
 import type { ServerMessage } from './net/protocol'
+import { defaultTrack, tracks, type MusicTrack } from './audio/tracks'
 import { createAudio } from './audio/audio'
 import { GameSession } from './app/GameSession'
 import { OnlineSession } from './app/OnlineSession'
-import { loadPrefs, savePrefs, loadStats } from './app/prefs'
+import { loadPrefs, savePrefs, loadStats, DEFAULT_FX_VOLUME, DEFAULT_MUSIC_VOLUME } from './app/prefs'
 import { Tweens } from './render/tween'
-
-declare global {
-  interface Window {
-    __THREE_GAME_DIAGNOSTICS__?: () => object
-    __FX_TEST__?: (kind: 'bomb' | 'wild', tier?: number) => void
-    __PAUSE__?: (p: boolean) => void
-    __READY__?: boolean
-  }
-}
 
 const app = document.getElementById('app')
 if (!app) throw new Error('#app not found')
 
-const render = createRenderer(app)
-const tweens = new Tweens()
-render.onFrame((dt) => tweens.update(dt))
-
-const audio = createAudio()
-const table = createTable(render.scene, tweens)
-const effects = createEffects(render.scene, tweens)
-const hand = createHandView(render.scene, render.camera, render.domElement, tweens)
-const avatars = createAvatarView(render.scene)
-render.onFrame((dt) => avatars.update(dt))
-const hud = createHud(app)
-
-// ── 偏好恢复（localStorage）──
-const prefs = loadPrefs()
-if (prefs.quality) render.setQuality(prefs.quality)
-tweens.timeScale = prefs.speed
-audio.setMuted(prefs.muted)
-audio.setVolume(prefs.volume)
-hud.setActiveQuality(render.getQuality())
-hud.setMuted(prefs.muted)
-hud.setVolume(prefs.volume)
-hud.setActiveSpeed(prefs.speed)
-
-hud.onQuality((q) => { render.setQuality(q); savePrefs({ quality: q }) })
-hud.onMute((m) => {
-  audio.setMuted(m)
-  if (!m) audio.startBgm()
-  savePrefs({ muted: m })
-})
-hud.onVolume((v) => { audio.setVolume(v); savePrefs({ volume: v }) })
-hud.onSpeed((s) => { tweens.timeScale = s; hud.setActiveSpeed(s); savePrefs({ speed: s }) })
-hud.onDifficulty((d) => savePrefs({ difficulty: d })) // 难度应用由 GameSession 自身监听
-
-const session = new GameSession({ table, hand, hud, render, effects, audio, level: '2', seed: Date.now() })
-session.setDifficulty(prefs.difficulty)
-
-// 首个用户手势解锁音频并起 BGM（浏览器自动播放策略；点菜单即触发）
-const unlock = (): void => {
-  audio.unlock()
-  if (!audio.isMuted()) audio.startBgm()
-}
-window.addEventListener('pointerdown', unlock, { once: true })
-
-// 开局菜单：选难度 → 开始
-const startLocal = (d: Parameters<typeof session.setDifficulty>[0]): void => {
-  session.setDifficulty(d)
-  savePrefs({ difficulty: d })
-  avatars.show() // 人机对局：下家/队友/上家三个 AI 座位显示 3D 形象
-  session.start()
+function mount(app: HTMLElement) {
+  const render = createRenderer(app)
+  if (!render) {
+    offerGraphicsRetry(app, () => mount(app))
+    return
+  }
+  startGame(app, render)
 }
 
-// 解析 URL 参数 — 朋友分享的 ?room=XXXX 自动加入
-let autoJoinRoom: string | undefined = (() => {
-  const code = new URLSearchParams(location.search).get('room')
-  if (code) window.history.replaceState(null, '', location.pathname) // 即时清理 URL
-  return code ?? undefined
-})()
+function startGame(app: HTMLElement, render: RenderContext) {
+  watchGraphics(app, render.domElement)
+  const tweens = new Tweens()
+  render.onFrame((dt) => tweens.update(dt))
 
-// WebSocket 地址：开发模式用独立端口 8787，生产模式用同主机 /ws 路径
-const wsUrl = import.meta.env.DEV
-  ? `ws://${location.hostname}:8787`
-  : `${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.host}`
+  const audio = createAudio(() => hud.message('曲目暂不可用，可在设置里点按重试或换曲'))
+  const avatars = createAvatarView(render.scene, async model => {
+    await Promise.all([render.prepare(model), render.ready])
+  })
+  const table = createTable(render.scene, tweens, avatars.origin)
+  const effects = createEffects(render.scene, tweens, render.prepare)
+  const hand = createHandView(render.scene, render.camera, render.domElement, tweens)
+  render.onFrame((dt) => avatars.update(dt, tweens.timeScale))
+  const hud = createHud(app)
+  let online: OnlineSession | undefined
+  hud.onView(on => render.inspect(on))
+  hud.onLeave(() => {
+    online?.destroy()
+    location.replace(location.pathname)
+  })
+  hud.onSeatUpdate((seat, counts) => avatars.setTurn(seat, counts))
 
-const startOnline = (): void => {
-  avatars.hide() // 联机对局真人坐位：隐藏 AI 形象
-  session.deactivate() // 停用离线 GameSession，避免回调冲突
-  createLobby(app, {
-    serverUrl: wsUrl,
-    playerName: '',
-    autoJoinRoom,
-    onStart: (transport: ClientTransport, _localSeat: Seat, msg: ServerMessage & { type: 'game_start' }) => {
-      autoJoinRoom = undefined
-      new OnlineSession(transport, { table, hand, hud, render, effects, audio, avatars }, msg)
-    },
-    onJoinGame: (transport: ClientTransport, msg: ServerMessage & { type: 'game_sync' }) => {
-      autoJoinRoom = undefined
-      new OnlineSession(transport, { table, hand, hud, render, effects, audio, avatars }, msg)
-    },
-    onBack: () => {
-      autoJoinRoom = undefined
-      createMenu(app, {
-        stats: loadStats(),
-        initialDifficulty: prefs.difficulty,
-        onStart: startLocal,
-        onOnline: startOnline,
+  // ── 偏好恢复（localStorage）──
+  const prefs = loadPrefs()
+  if (prefs.quality) render.setQuality(prefs.quality)
+  avatars.setHighQuality(render.getQuality() === 'high')
+  tweens.timeScale = prefs.speed
+  audio.setMuted(prefs.muted)
+  audio.setVolume(prefs.volume)
+  function chooseTrack(track: MusicTrack) {
+    audio.setMusicTrack(track)
+    hud.setMusicTrack(track)
+  }
+  chooseTrack(prefs.musicTrack && Object.hasOwn(tracks, prefs.musicTrack) ? prefs.musicTrack : defaultTrack)
+  hud.onMusicTrack(track => {
+    chooseTrack(track)
+    savePrefs({ musicTrack: track })
+  })
+  audio.setMusicVolume(prefs.musicVolume ?? DEFAULT_MUSIC_VOLUME)
+  audio.setFxVolume(prefs.fxVolume ?? DEFAULT_FX_VOLUME)
+  hud.setActiveQuality(render.getQuality())
+  hud.setMuted(prefs.muted)
+  hud.setVolume(prefs.volume)
+  hud.setMusicVolume(prefs.musicVolume ?? DEFAULT_MUSIC_VOLUME)
+  hud.setFxVolume(prefs.fxVolume ?? DEFAULT_FX_VOLUME)
+  hud.setActiveSpeed(prefs.speed)
+
+  hud.onQuality((q) => {
+    render.setQuality(q)
+    avatars.setHighQuality(q === 'high')
+    hud.setActiveQuality(q)
+    savePrefs({ quality: q })
+  })
+  // 进入任何模式之前即可静音，首次点静音不触发音乐和音效文件的读取。
+  const frontAudio = document.createElement('button')
+  frontAudio.id = 'front-audio'
+  frontAudio.setAttribute('aria-label','全部静音')
+  frontAudio.setAttribute('aria-pressed',String(prefs.muted))
+  frontAudio.title = prefs.muted ? '恢复声音' : '全部静音'
+  frontAudio.innerHTML = soundIcon
+  const weather = document.createElement('button')
+  weather.id = 'front-rain'
+  weather.innerHTML = rainIcon + '<span>听雨</span>'
+  weather.setAttribute('aria-label', '窗外听雨')
+  const frontControls = document.createElement('div')
+  frontControls.id = 'front-controls'
+  frontControls.append(weather,frontAudio)
+  app.appendChild(frontControls)
+  let rainLevel = 0
+  let previousRain = .45
+  function applyRain(volume: number) {
+    rainLevel = Number.isFinite(volume) ? Math.min(1, Math.max(0,volume)) : 0
+    if (rainLevel) previousRain = rainLevel
+    weather.setAttribute('aria-pressed', String(rainLevel > 0))
+    weather.title = rainLevel ? '关闭窗外听雨' : '开启窗外听雨'
+    hud.setRainVolume(rainLevel)
+    render.setRain(rainLevel > 0)
+    audio.setRainVolume(rainLevel)
+  }
+  function changeRain(volume: number) {
+    applyRain(volume)
+    savePrefs({rainVolume: rainLevel})
+  }
+  applyRain(prefs.rainVolume ?? 0)
+  hud.onRainVolume(changeRain)
+  weather.addEventListener('click', () => {
+    changeRain(rainLevel ? 0 : previousRain)
+    unlock()
+  })
+  const changeMute = (muted: boolean) => {
+    audio.setMuted(muted)
+    frontAudio.setAttribute('aria-pressed',String(muted))
+    frontAudio.title = muted ? '恢复声音' : '全部静音'
+    savePrefs({ muted })
+  }
+  hud.onMute(muted => {
+    changeMute(muted)
+    if (!muted) unlock()
+  })
+  frontAudio.addEventListener('click', () => {
+    const muted = !audio.isMuted()
+    hud.setMuted(muted)
+    changeMute(muted)
+    if (!muted) unlock()
+  })
+  hud.onVolume((v) => { audio.setVolume(v); savePrefs({ volume: v }) })
+  hud.onMusicVolume((v) => { audio.setMusicVolume(v); savePrefs({ musicVolume: v }) })
+  hud.onFxVolume((v) => { audio.setFxVolume(v); savePrefs({ fxVolume: v }) })
+  hud.onSpeed((s) => { tweens.timeScale = s; hud.setActiveSpeed(s); savePrefs({ speed: s }) })
+  hud.onDifficulty((d) => savePrefs({ difficulty: d })) // 难度应用由 GameSession 自身监听
+
+  const session = new GameSession({ table, hand, hud, render, effects, audio, avatars, level: '2', seed: Date.now() })
+  session.setDifficulty(prefs.difficulty)
+
+  // 用点击或键盘手势同步解锁，移动端中断或自动播放被拒后允许下次操作重试。
+  const unlock = (event?: Event): void => {
+    if (event?.target instanceof Element && event.target.closest('#front-controls, #btn-mute')) return
+    if (event instanceof KeyboardEvent && ['Tab','Shift','Control','Alt','Meta'].includes(event.key)) return
+    audio.unlock()
+    audio.startBgm()
+  }
+  window.addEventListener('click', unlock, { capture: true })
+  window.addEventListener('keydown', unlock, { capture: true })
+
+  // 开局菜单：选难度 → 开始
+  const startLocal = (d: Parameters<typeof session.setDifficulty>[0]): void => {
+    session.setDifficulty(d)
+    savePrefs({ difficulty: d })
+    avatars.show() // 人机对局：下家/队友/上家三个 AI 座位显示 3D 形象
+    session.start()
+  }
+
+  // 解析 URL 参数 — 朋友分享的 ?room=XXXX 自动加入
+  let autoJoinRoom: string | undefined = (() => {
+    const code = new URLSearchParams(location.search).get('room')
+    if (code) window.history.replaceState(null, '', location.pathname) // 即时清理 URL
+    return code ?? undefined
+  })()
+
+  // 开发服务监听独立端口，生产 WebSocket 复用页面的域名、端口与根路径。
+  const wsUrl = import.meta.env.DEV
+    ? `ws://${location.hostname}:8787`
+    : `${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.host}`
+
+  const showMenu = (): void => {
+    function present() {
+      if (!menu.isConnected || menu.classList.contains('viewing')) return
+      const live = avatars.isLoaded()
+      menu.classList.toggle('live', live)
+      render.setView(live ? 'menu' : 'table')
+      avatars.cover(live)
+    }
+    function leave() {
+      hideShortcut?.()
+      render.setView('table')
+      avatars.cover(false)
+    }
+    const menu = createMenu(app, {
+      stats: loadStats(),
+      initialDifficulty: prefs.difficulty,
+      onStart: d => {
+        leave()
+        // 冷启动时可先选难度和开局。待桌面材质可用后再同步触发发牌动作与拟音。
+        void render.ready.then(() => startLocal(d))
+      },
+      onOnline: () => { leave(); startOnline() },
+      onGallery: el => openGallery(el, avatars, render, audio, present),
+    })
+    const hideShortcut = showTableShortcut(frontControls, code => {
+      unlock()
+      autoJoinRoom = code
+      menu.remove()
+      leave()
+      startOnline()
+    })
+    const ray = new THREE.Raycaster()
+    const ndc = new THREE.Vector2()
+    const underPointer = (event: MouseEvent) => {
+      if (event.target !== menu || menu.classList.contains('viewing')) return
+      ray.setFromCamera(canvasPoint(ndc, render.domElement, event), render.camera)
+      return avatars.pick(ray)
+    }
+    menu.addEventListener('click', event => {
+      const actor = underPointer(event)
+      if (actor) openGallery(menu, avatars, render, audio, present, actor)
+    })
+    let lastHover = -100
+    menu.addEventListener('pointermove', event => {
+      if (event.pointerType !== 'mouse' || event.timeStamp - lastHover < 62) return
+      lastHover = event.timeStamp
+      menu.classList.toggle('over-guardian', !!underPointer(event))
+    })
+    void avatars.ready.then(present)
+  }
+
+  const startOnline = (): void => {
+    avatars.hide() // 联机对局进入大厅时隐藏角色
+    createLobby(app, {
+      serverUrl: wsUrl,
+      onSeated: () => audio.seated(),
+      playerName: '',
+      autoJoinRoom,
+      onStart: (transport: ClientTransport, _localSeat: Seat, msg: ServerMessage & { type: 'game_start' }) => {
+        autoJoinRoom = undefined
+        session.deactivate()
+        online = new OnlineSession(transport, { table, hand, hud, render, effects, audio, avatars }, msg)
+      },
+      onJoinGame: (transport: ClientTransport, msg: ServerMessage & { type: 'game_sync' }) => {
+        autoJoinRoom = undefined
+        session.deactivate()
+        online = new OnlineSession(transport, { table, hand, hud, render, effects, audio, avatars }, msg)
+      },
+      onBack: () => {
+        autoJoinRoom = undefined
+        showMenu()
+      },
+    })
+  }
+
+  // 自动加入房间（分享链接）→ 跳过菜单，直接进大厅
+  if (autoJoinRoom) {
+    startOnline()
+  } else {
+    showMenu()
+  }
+
+  // 诊断 / QA / 特效钩子（仅开发/测试环境，生产构建 tree-shaking 移除）
+  if (import.meta.env.DEV) {
+    /** 平放牌面的真实屏幕尺寸：投影局部 X(宽)/Y(高) 轴到屏幕像素（含 mesh 世界缩放） */
+    const cardFaceSize = (mesh: THREE.Object3D): { w: number; h: number; valid: boolean } => {
+      const m = mesh.matrixWorld
+      const o = new THREE.Vector3().setFromMatrixPosition(m)
+      const sc = new THREE.Vector3().setFromMatrixScale(m)
+      const axisX = new THREE.Vector3(1, 0, 0).transformDirection(m)
+      const axisY = new THREE.Vector3(0, 1, 0).transformDirection(m)
+      const { w: vw, h: vh } = canvasSize()
+      // 透视相机下，朝远方延长一张牌会低估牌高。直接投影两条对边的中点。
+      const span = (axis: THREE.Vector3, length: number) => {
+        const a = o.clone().addScaledVector(axis, -length / 2).project(render.camera)
+        const b = o.clone().addScaledVector(axis, length / 2).project(render.camera)
+        return Math.hypot((a.x-b.x)*vw/2, (a.y-b.y)*vh/2)
+      }
+      return { w: span(axisX,CARD_W * sc.x), h: span(axisY,CARD_H * sc.y), valid: true }
+    }
+    /** 画布逻辑尺寸（旋转态下 ≠ innerWidth/innerHeight，px 换算须用画布尺寸） */
+    const canvasSize = (): { w: number; h: number } => ({
+      w: render.domElement.clientWidth || window.innerWidth,
+      h: render.domElement.clientHeight || window.innerHeight,
+    })
+    /** 世界 AABB → 屏幕像素 bbox（用于调参：手牌/角色的真实屏幕占比） */
+    const projectOnScreen = (obj: THREE.Object3D): { w: number; h: number; cx: number; cy: number; valid: boolean } => {
+      // 用每个网格局部包围盒的八角投影。先合并世界 AABB 会虚增倾斜手牌的高度。
+      const pts: THREE.Vector3[] = []
+      obj.traverseVisible(mesh => {
+        if (!(mesh instanceof THREE.Mesh) || mesh.userData.decoration) return
+        const geo = mesh.geometry
+        if (!geo.boundingBox) geo.computeBoundingBox()
+        const { min, max } = geo.boundingBox
+        for (const x of [min.x, max.x]) for (const y of [min.y, max.y]) for (const z of [min.z, max.z]) {
+          pts.push(new THREE.Vector3(x,y,z).applyMatrix4(mesh.matrixWorld))
+        }
       })
-    },
-  })
-}
-
-// 自动加入房间（分享链接）→ 跳过菜单，直接进大厅
-if (autoJoinRoom) {
-  startOnline()
-} else {
-  createMenu(app, {
-    stats: loadStats(),
-    initialDifficulty: prefs.difficulty,
-    onStart: startLocal,
-    onOnline: startOnline,
-  })
-}
-
-// 诊断 / QA / 特效钩子（仅开发/测试环境，生产构建 tree-shaking 移除）
-if (import.meta.env.DEV) {
-  /** 平放牌面的真实屏幕尺寸：投影局部 X(宽)/Y(高) 轴到屏幕像素（含 mesh 世界缩放） */
-  const cardFaceSize = (mesh: THREE.Object3D): { w: number; h: number; valid: boolean } => {
-    const m = mesh.matrixWorld
-    const o = new THREE.Vector3().setFromMatrixPosition(m)
-    const sc = new THREE.Vector3().setFromMatrixScale(m)
-    const axisX = new THREE.Vector3(1, 0, 0).transformDirection(m)
-    const axisY = new THREE.Vector3(0, 1, 0).transformDirection(m)
-    const p0 = o.clone().project(render.camera)
-    const px = o.clone().addScaledVector(axisX, CARD_W * sc.x).project(render.camera)
-    const py = o.clone().addScaledVector(axisY, CARD_H * sc.y).project(render.camera)
-    const { w: vw, h: vh } = canvasSize()
-    const toPx = (v: THREE.Vector3): [number, number] => [((v.x + 1) / 2) * vw, ((1 - v.y) / 2) * vh]
-    const [ax, ay] = toPx(p0)
-    const [bx, by] = toPx(px)
-    const [cx, cy] = toPx(py)
-    return { w: Math.hypot(bx - ax, by - ay), h: Math.hypot(cx - ax, cy - ay), valid: true }
-  }
-  /** 画布逻辑尺寸（旋转态下 ≠ innerWidth/innerHeight，px 换算须用画布尺寸） */
-  const canvasSize = (): { w: number; h: number } => ({
-    w: render.domElement.clientWidth || window.innerWidth,
-    h: render.domElement.clientHeight || window.innerHeight,
-  })
-  /** 世界 AABB → 屏幕像素 bbox（用于调参：手牌/机器人的真实屏幕占比） */
-  const projectOnScreen = (obj: THREE.Object3D): { w: number; h: number; cx: number; cy: number; valid: boolean } => {
-    const box = new THREE.Box3().setFromObject(obj)
-    if (box.isEmpty()) return { w: 0, h: 0, cx: 0, cy: 0, valid: false }
-    const pts: THREE.Vector3[] = []
-    for (const x of [box.min.x, box.max.x]) for (const y of [box.min.y, box.max.y]) for (const z of [box.min.z, box.max.z]) pts.push(new THREE.Vector3(x, y, z))
-    let minX = 1e9, minY = 1e9, maxX = -1e9, maxY = -1e9
-    for (const p of pts) {
-      const v = p.project(render.camera)
-      minX = Math.min(minX, v.x); maxX = Math.max(maxX, v.x)
-      minY = Math.min(minY, v.y); maxY = Math.max(maxY, v.y)
+      if (!pts.length) return { w: 0, h: 0, cx: 0, cy: 0, valid: false }
+      let minX = 1e9, minY = 1e9, maxX = -1e9, maxY = -1e9
+      for (const p of pts) {
+        const v = p.project(render.camera)
+        minX = Math.min(minX, v.x); maxX = Math.max(maxX, v.x)
+        minY = Math.min(minY, v.y); maxY = Math.max(maxY, v.y)
+      }
+      const { w: vw, h: vh } = canvasSize()
+      return {
+        w: ((maxX - minX) / 2) * vw,
+        h: ((maxY - minY) / 2) * vh,
+        cx: ((minX + maxX + 2) / 4) * vw,
+        cy: ((2 - (minY + maxY)) / 4) * vh, // NDC +1=顶部 → 距顶像素
+        valid: true,
+      }
     }
-    const { w: vw, h: vh } = canvasSize()
-    return {
-      w: ((maxX - minX) / 2) * vw,
-      h: ((maxY - minY) / 2) * vh,
-      cx: ((minX + maxX + 2) / 4) * vw,
-      cy: ((2 - (minY + maxY)) / 4) * vh, // NDC +1=顶部 → 距顶像素
-      valid: true,
-    }
-  }
-  window.__THREE_GAME_DIAGNOSTICS__ = () => ({
-    fps: render.getFps(),
-    quality: render.getQuality(),
-    renderer: render.renderer.info.render,
-    tweens: tweens.active,
-    muted: audio.isMuted(),
-    selected: hand.getSelected().length,
-    state: session.getState(),
-    avatars: { visible: avatars.isVisible(), loaded: avatars.isLoaded() },
-    handDealing: hand.isDealing(),
-    layout: {
-      viewport: canvasSize(),
-      hand: projectOnScreen(hand.getGroup()),
-      // 手牌单张牌面尺寸（比整组 bbox 稳定，含倾角修正）
-      handCard: (() => {
-        let best = { w: 0, h: 0, valid: false }
-        hand.getGroup().traverse((o) => {
-          if ((o as THREE.Mesh).isMesh) {
-            const s = cardFaceSize(o)
-            if (s.valid && s.h > best.h) best = s
-          }
-        })
-        return best
-      })(),
-      // 打出的牌：牌面真实屏幕尺寸（played=最大张/近槽，playedMin=最小张/远槽）
-      played: (() => {
-        let best = { w: 0, h: 0, valid: false }
-        let worst = { w: Infinity, h: Infinity, valid: false }
-        table.getPlayGroup().traverse((o) => {
-          if ((o as THREE.Mesh).isMesh) {
-            const s = cardFaceSize(o)
-            if (s.valid) {
-              if (s.h * s.w > best.w * best.h) best = s
-              if (s.h * s.w < worst.w * worst.h) worst = s
+    window.__THREE_GAME_DIAGNOSTICS__ = () => ({
+      fps: render.getFps(),
+      quality: render.getQuality(),
+      renderer: render.renderer.info.render,
+      tweens: tweens.active,
+      transfers: table.group.children.filter(m => m.name === '贡还 · 明牌').map(m => ({
+        position: m.position.toArray(), scale: m.scale.x,
+      })),
+      impacts: render.scene.children.filter(g => g.name === '落牌 · 金砂').map(g => [g.position.x, g.position.z]),
+      rainVisible: render.scene.getObjectByName('窗外 · 夜雨')?.visible,
+      lights: render.scene.children.filter(g => g instanceof THREE.Light).length,
+      muted: audio.isMuted(),
+      audioMix: audio.getMix(),
+      selected: hand.getSelected().length,
+      selectedIds: hand.getSelected().map(c => c.id),
+      state: session.getState(),
+      avatars: { visible: avatars.isVisible(), loaded: avatars.isLoaded(), ...avatars.detailState(),
+        yaw: avatars.getInstances().map(a => a.visible ? a.rotation.y : null) },
+      handDealing: hand.isDealing(),
+      layout: {
+        viewport: canvasSize(),
+        camera: render.camera.position.toArray(),
+        hitPoints: hand.getGroup().children.filter(m => m.userData.usable).map(m => {
+          const { card, hit } = m.userData
+          const v = new THREE.Vector3(hit.x, hit.y, 0).applyMatrix4(m.matrixWorld).project(render.camera)
+          const rect = render.domElement.getBoundingClientRect()
+          const u = (v.x + 1) / 2, w = (1 - v.y) / 2
+          const rotated = rect.width < rect.height && render.domElement.clientWidth > render.domElement.clientHeight
+          return { id: card.id, rank: card.rank, x: rect.left + rect.width * (rotated ? 1-w : u),
+            y: rect.top + rect.height * (rotated ? u : w) }
+        }),
+        hand: projectOnScreen(hand.getGroup()),
+        // 手牌单张牌面尺寸（比整组 bbox 稳定，含倾角修正）
+        handCard: (() => {
+          let best = { w: 0, h: 0, valid: false }
+          hand.getGroup().traverse((o) => {
+            if ((o as THREE.Mesh).isMesh && !o.userData.decoration) {
+              const s = cardFaceSize(o)
+              if (s.valid && s.h > best.h) best = s
             }
-          }
-        })
-        return { best, worst }
-      })(),
-      playedArea: projectOnScreen(table.getPlayGroup()),
-      // 机器人手骨世界坐标（Middle1=手中心；验证手臂矫正：手应在身体侧下方，|x|>0、y<肩高）
-      hands: (() => {
-        const out: { bone: string; x: number; y: number; z: number }[] = []
-        const v = new THREE.Vector3()
-        avatars.getGroup().traverse((o) => {
-          const b = o as THREE.Bone
-          if (b.isBone && (b.name === 'Middle1L' || b.name === 'Middle1R')) {
-            b.getWorldPosition(v)
-            out.push({ bone: b.name, x: v.x, y: v.y, z: v.z })
-          }
-        })
-        return out
-      })(),
-      // 三个机器人实例（AI_SEATS 顺序 1/2/3），只量可见的
-      avatars: [0, 1, 2].map((i) => {
-        const inst = avatars.getGroup().children[i] as THREE.Object3D | undefined
-        return inst && inst.visible ? projectOnScreen(inst) : null
-      }),
-    },
-  })
-  window.__FX_TEST__ = (kind, tier = 6) => {
-    if (kind === 'bomb') {
-      effects.bomb(tier)
-      const s = tier >= 1000 ? 1 : Math.min((tier - 3) / 6, 1)
-      render.shake(0.07 + 0.22 * s, 0.35 + 0.35 * s)
-      audio.bomb(tier)
-    } else {
-      effects.wild()
-      audio.wild()
+          })
+          return best
+        })(),
+        // 打出的牌：牌面真实屏幕尺寸（played=最大张/近槽，playedMin=最小张/远槽）
+        played: (() => {
+          let best = { w: 0, h: 0, valid: false }
+          let worst = { w: Infinity, h: Infinity, valid: false }
+          table.getPlayGroup().traverse((o) => {
+            if ((o as THREE.Mesh).isMesh && !o.userData.decoration) {
+              const s = cardFaceSize(o)
+              if (s.valid) {
+                if (s.h * s.w > best.w * best.h) best = s
+                if (s.h * s.w < worst.w * worst.h) worst = s
+              }
+            }
+          })
+          return { best, worst }
+        })(),
+        playedArea: projectOnScreen(table.getPlayGroup()),
+        // 持牌爪的世界坐标
+        hands: (() => {
+          const out: { bone: string; x: number; y: number; z: number }[] = []
+          const v = new THREE.Vector3()
+          avatars.getGroup().traverse((o) => {
+            const b = o as THREE.Bone
+            if (b.name === 'pawLeft' || b.name === 'pawRight') {
+              b.getWorldPosition(v)
+              out.push({ bone: b.name, x: v.x, y: v.y, z: v.z })
+            }
+          })
+          return out
+        })(),
+        // 三个角色实例（AI_SEATS 顺序 1/2/3），只量可见的；用实例列表而非子节点下标，
+        // 避免接触阴影等附属网格插进 group.children 后把下标顶偏
+        avatars: avatars.getInstances().map((inst) => (inst.visible ? projectOnScreen(inst) : null)),
+      },
+    })
+    window.__FX_TEST__ = (kind, tier = 6) => {
+      if (kind === 'bomb') {
+        effects.bomb(tier)
+        const s = tier >= 1000 ? 1 : Math.min((tier - 3) / 6, 1)
+        render.shake(.034 + .095 * s, .20 + .19 * s)
+        audio.bomb(tier)
+      } else {
+        effects.wild()
+        audio.wild()
+      }
+    }
+    window.__PAUSE__ = (p) => tweens.setPaused(p)
+  }
+  // 测试钩子（供 bot playtest / canvas 检查使用，仅 dev）
+  if (import.meta.env.DEV) {
+    window.__THREE_GAME_TEST_HOOKS__ = {
+      seed(value: number) {
+        // 重建 session 用新种子（下一局起效）
+        ;(session as unknown as { seed: number }).seed = value
+      },
+      setState(name: string) {
+        // 上一副本家头游、队友下游，下一副打 3。只在开发版单机开局前设置。
+        if (name === 'tribute-return' && !online && !session.getState().counts.length) {
+          Object.assign(session, {
+            seed: 5, lastFinished: [0, 1, 3, 2],
+            match: { levels: ['3', '2'], banker: 0, aFails: [0, 0], winner: null },
+          })
+        }
+      },
+      setPausedForScreenshot(paused: boolean) {
+        window.__PAUSE__?.(paused)
+      },
     }
   }
-  window.__PAUSE__ = (p) => tweens.setPaused(p)
+  void render.ready.then(() => {
+    document.getElementById('preparing')?.remove()
+    window.__READY__ = true
+  })
 }
-// 测试钩子（供 bot playtest / canvas 检查使用，仅 dev）
-if (import.meta.env.DEV) {
-  window.__THREE_GAME_TEST_HOOKS__ = {
-    seed(value: number) {
-      // 重建 session 用新种子（下一局起效）
-      ;(session as unknown as { seed: number }).seed = value
-    },
-    setState(_name: string) {
-      // 命名状态映射由调用方管理，此处提供占位
-    },
-    setPausedForScreenshot(paused: boolean) {
-      window.__PAUSE__?.(paused)
-    },
-  }
-}
-window.__READY__ = true
+
+mount(app)

@@ -1,6 +1,6 @@
 /**
- * 布局测量测试：读取 dev 诊断的 layout（手牌/打出牌/机器人在屏幕上的真实像素 bbox），
- * 两阶段测量：①发牌完成测满手牌 ②人类出牌后测打出牌/重叠/机器人。运行后看 LAYOUT 输出调参。
+ * 布局测量测试：读取 dev 诊断的 layout（手牌/打出牌/角色在屏幕上的真实像素 bbox），
+ * 两阶段测量：①发牌完成测满手牌 ②人类出牌后测打出牌/重叠/角色。运行后看 LAYOUT 输出调参。
  *
  * 运行：npx playwright test tests/layout-measure.spec.ts
  */
@@ -18,7 +18,10 @@ interface Layout {
 }
 
 async function layout(page: import('@playwright/test').Page): Promise<Layout> {
-  return page.evaluate(() => (window as any).__THREE_GAME_DIAGNOSTICS__().layout) as Promise<Layout>
+  return page.evaluate(() => {
+    const { viewport, hand, handCard, played, playedArea, avatars } = (window as any).__THREE_GAME_DIAGNOSTICS__().layout
+    return { viewport, hand, handCard, played, playedArea, avatars }
+  }) as Promise<Layout>
 }
 
 async function startLocal(page: import('@playwright/test').Page): Promise<void> {
@@ -26,6 +29,7 @@ async function startLocal(page: import('@playwright/test').Page): Promise<void> 
   await page.waitForFunction(() => (window as any).__READY__ === true)
   const helpClose = page.locator('.menu-help-close')
   if (await helpClose.isVisible().catch(() => false)) await helpClose.click()
+  await page.evaluate(() => (window as any).__THREE_GAME_TEST_HOOKS__.seed(5)) // 翻牌后人类首领
   await page.locator('.menu-start').click()
   // 等发牌完成（counts[0]===27 且 handDealing=false 才同时成立，不依赖捕捉瞬时 dealing=true）
   await page.waitForFunction(
@@ -43,7 +47,7 @@ async function startLocal(page: import('@playwright/test').Page): Promise<void> 
 test.describe('移动端布局测量', () => {
   test.describe('华为真横屏 906×420', () => {
     test.use({ viewport: { width: 906, height: 420 }, deviceScaleFactor: 3, isMobile: true, hasTouch: true })
-    test('手牌/打出牌/机器人布局合理且不重叠', async ({ page }) => {
+    test('手牌/打出牌/角色布局合理且不重叠', async ({ page }) => {
       await startLocal(page)
       await page.waitForTimeout(4500) // 发牌动画完成
 
@@ -77,7 +81,7 @@ test.describe('移动端布局测量', () => {
       const playedBottom = post.playedArea.cy + post.playedArea.h / 2
       const handTop = post.hand.cy - post.hand.h / 2
       expect(playedBottom - handTop).toBeLessThanOrEqual(vh * 0.02)
-      // 三个机器人可见、侧座 ≥24% 屏高、不出左右边界
+      // 三个角色可见、侧座 ≥24% 屏高、不出左右边界
       const vis = post.avatars.filter((b): b is Box => !!b && b.valid)
       expect(vis.length).toBe(3)
       for (const b of vis) {

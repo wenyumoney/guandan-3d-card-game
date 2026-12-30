@@ -1,6 +1,6 @@
 // ── 一局流程状态机 ──────────────────────────────────────────────────────
 // 轮流出牌或过牌；连续过牌回到收牌方 → 收牌方自由领出；出完手牌记名次。
-// 一局在 3 家出完时结束（余下 1 家为末游），产出 finished = [头游,二游,三游,末游]。
+// 三家出完或出现双下时结束。双下方两人并列，finished 的末两席仅按座号存储。
 
 import { type Card, type NormalRank } from './cards'
 import { type Combo, canFormCombo, beats } from './combos'
@@ -46,8 +46,9 @@ function nextActiveSeat(s: RoundState, from: Seat): Seat {
 }
 
 function handHasAll(hand: Card[], cards: Card[]): boolean {
-  const ids = new Set(hand.map((c) => c.id))
-  return cards.every((c) => ids.has(c.id))
+  // 重复 id 由 canFormCombo 统一拒绝。避免在 AI 的每步模拟重建整手牌的索引。
+  return cards.every((c) => hand.some((held) =>
+    held.id === c.id && held.suit === c.suit && held.rank === c.rank))
 }
 
 /** 校验一次出牌是否合法（不改状态）。 */
@@ -56,7 +57,7 @@ export function validatePlay(s: RoundState, seat: Seat, cards: Card[], combo: Co
   if (seat !== s.current) return { ok: false, reason: '未轮到该玩家' }
   if (cards.length === 0) return { ok: false, reason: '未选牌' }
   if (!handHasAll(s.hands[seat], cards)) return { ok: false, reason: '所选牌不在手中' }
-  if (!canFormCombo(cards, combo.type, combo.rank, s.level, combo.length)) {
+  if (!combo || combo.length !== cards.length || !canFormCombo(cards, combo.type, combo.rank, s.level, combo.length)) {
     return { ok: false, reason: '所选牌无法组成声明的牌型' }
   }
   if (s.table !== null && !beats(combo, s.table)) return { ok: false, reason: '压不过桌面牌' }
@@ -78,10 +79,7 @@ export function play(s: RoundState, seat: Seat, cards: Card[], combo: Combo): Ac
     s.finished.push(seat)
     // 双下：同队两人先出完 → 立即终局，败方不再打
     if (s.finished.length === 2 && teamOf(s.finished[0]) === teamOf(s.finished[1])) {
-      const losers = SEATS.filter((x) => !s.finished.includes(x)).sort(
-        (a, b) => s.hands[a].length - s.hands[b].length, // 牌少者三游，多者末游
-      )
-      s.finished.push(losers[0], losers[1])
+      s.finished.push(...SEATS.filter((x) => !s.finished.includes(x)))
       s.over = true
       return { ok: true }
     }

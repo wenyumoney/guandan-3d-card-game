@@ -15,14 +15,10 @@
  */
 import { test, expect } from '@playwright/test'
 
-/** 注入安全区 insets（Chrome 128+ 用 setSafeAreaInsetsOverride，旧版回退 setSafeAreaInsets） */
+/** 注入安全区 insets（使用项目配套的 Chromium 和 CDP 接口） */
 async function injectSafeArea(page: import('@playwright/test').Page, insets: { top: number; left: number; bottom: number; right: number }) {
   const cdp = await page.context().newCDPSession(page)
-  try {
-    await cdp.send('Emulation.setSafeAreaInsetsOverride', { insets })
-  } catch {
-    await cdp.send('Emulation.setSafeAreaInsets', { insets })
-  }
+  await cdp.send('Emulation.setSafeAreaInsetsOverride', { insets })
 }
 
 /** 等待游戏就绪（首页挂载 + 钩子就位） */
@@ -109,6 +105,8 @@ for (const p of PORTRAIT_PROFILES) {
 
     test('HUD 不越界 + 触控目标 ≥40px', async ({ page }) => {
       await waitReady(page)
+      await page.locator('.menu-start').tap()
+      await expect(page.locator('#hud')).toBeVisible()
 
       const m = await page.evaluate(() => {
         const out: Record<string, { x: number; y: number; w: number; h: number }> = {}
@@ -130,14 +128,15 @@ for (const p of PORTRAIT_PROFILES) {
         expect(r.y + r.h, `${sel}.bottom`).toBeLessThanOrEqual(m.vh + 1)
       }
       // 触控目标：出牌键 ≥48px（大按钮操作台），其余主键 ≥40px
-      expect(m.out['#btn-play']?.h ?? 0, '#btn-play 触控高度').toBeGreaterThanOrEqual(48)
+      expect(Math.min(m.out['#btn-play'].w, m.out['#btn-play'].h), '#btn-play 触控高度').toBeGreaterThanOrEqual(48)
       for (const sel of ['#btn-hint', '#btn-pass', '#btn-sort']) {
-        expect(m.out[sel]?.h ?? 0, `${sel} 触控高度`).toBeGreaterThanOrEqual(40)
+        expect(Math.min(m.out[sel].w,m.out[sel].h), `${sel} 触控高度`).toBeGreaterThanOrEqual(40)
       }
     })
 
     test('移动端 canvas 非空 + 视觉有变化', async ({ page }) => {
       await waitReady(page)
+      await page.locator('.menu-start').tap()
       // 等首帧真实渲染（draw calls > 0）
       await page.waitForFunction(
         () => {
@@ -246,6 +245,7 @@ for (const p of PORTRAIT_PROFILES) {
 
     test('竖屏旋转提示出现后自动淡出', async ({ page }) => {
       await waitReady(page)
+      await page.locator('.menu-start').tap()
       const hint = page.locator('#rotate-hint')
       await expect(hint).toBeVisible()
       // CSS 动画 4.5s 后 forwards 到 visibility:hidden
@@ -265,6 +265,8 @@ test.describe('真横屏剖面 iphone-14-pro (844×390)', () => {
   test('底部控件避开 Home 指示条 + 边缘元素不越界', async ({ page }) => {
     await injectSafeArea(page, { top: 0, left: 44, bottom: 21, right: 0 })
     await waitReady(page)
+    await page.locator('.menu-start').tap()
+    await expect(page.locator('#hud')).toBeVisible()
 
     const m = await page.evaluate(() => {
       const controls = document.querySelector('.controls')!.getBoundingClientRect()

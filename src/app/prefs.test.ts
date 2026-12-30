@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach } from 'vitest'
+import { Tweens } from '../render/tween'
 import {
   loadPrefs, savePrefs, DEFAULT_PREFS,
   loadStats, recordRound, DEFAULT_STATS,
@@ -33,6 +34,63 @@ describe('prefs 偏好设置', () => {
     expect(p.difficulty).toBe('easy')
     expect(p.volume).toBe(0.3)
     expect(p.speed).toBe(DEFAULT_PREFS.speed)
+  })
+
+  it('界面的所有速度与音量值均可保存，曲目和画质不丢失', () => {
+    for (const speed of [0.7, 1, 1.5]) {
+      for (let n = 0; n <= 100; n++) {
+        const prefs = {
+          difficulty: (['easy', 'normal', 'hard'] as const)[n % 3],
+          quality: (['low', 'medium', 'high'] as const)[n % 3],
+          muted: n % 2 === 0, musicTrack: n % 2 === 0 ? 'mist' as const : 'night' as const,
+          speed, volume: n / 100, musicVolume: (100 - n) / 100,
+          fxVolume: (n * 7 % 101) / 100, rainVolume: (n * 11 % 101) / 100,
+        }
+        savePrefs(prefs)
+        expect(loadPrefs()).toStrictEqual(prefs)
+      }
+    }
+  })
+
+  it('坏速度和未知画质单独回退，发牌仍能完成，已保存的静音与分轨设置保留', () => {
+    const valid = { muted: true, musicVolume: 0, fxVolume: .62, rainVolume: .3, musicTrack: 'night' }
+    for (const speed of [0, null, -1, 'fast', 99]) {
+      store.set('guandan.prefs', JSON.stringify({ ...valid, speed, quality: 'auto', difficulty: false }))
+      const prefs = loadPrefs()
+      expect(prefs).toStrictEqual({ ...DEFAULT_PREFS, ...valid })
+      const tweens = new Tweens()
+      tweens.timeScale = prefs.speed
+      tweens.add(.384, () => {}, { delay: .121 })
+      for (let i = 0; i < 60; i++) tweens.update(1 / 60)
+      expect(tweens.active).toBe(0)
+      savePrefs({ volume: .45 })
+      expect(JSON.parse(store.get('guandan.prefs')!)).toEqual({ ...DEFAULT_PREFS, ...valid, volume: .45 })
+    }
+  })
+
+  it('拒绝无效音量、伪布尔值与非本曲库键名，合法字段仍生效', () => {
+    for (const musicTrack of ['constructor', 'old', ['night']]) {
+      store.set('guandan.prefs', JSON.stringify({
+        musicTrack, muted: 'false', volume: 2, musicVolume: -.1, fxVolume: '0', rainVolume: null, speed: .7,
+      }))
+      expect(loadPrefs()).toStrictEqual({ ...DEFAULT_PREFS, speed: .7 })
+    }
+    savePrefs({ volume: 0, musicVolume: .3, fxVolume: .1 })
+    savePrefs({ volume: NaN, musicVolume: Infinity, fxVolume: -1, muted: true })
+    expect(loadPrefs()).toStrictEqual({ ...DEFAULT_PREFS, speed: .7, volume: 0, musicVolume: .3, fxVolume: .1, muted: true })
+  })
+
+  it('隐私模式阻止读取或写入时仍能使用当前操作的设置', () => {
+    const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')!
+    try {
+      Object.defineProperty(globalThis, 'localStorage', {
+        configurable: true, get() { throw new Error('storage disabled') },
+      })
+      expect(loadPrefs()).toStrictEqual(DEFAULT_PREFS)
+      expect(savePrefs({ speed: 1.5, muted: true })).toStrictEqual({ ...DEFAULT_PREFS, speed: 1.5, muted: true })
+    } finally {
+      Object.defineProperty(globalThis, 'localStorage', descriptor)
+    }
   })
 
   it('损坏 JSON 回退默认值', () => {

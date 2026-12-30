@@ -4,10 +4,10 @@
 // 只发出被确认合法的着法——生成器永不吐非法牌。
 
 import {
-  isWild, isJoker, singlePower, straightValue, SUITS,
+  isWild, isJoker, singlePower, straightValue, SUITS, LEVEL_POWER,
   type Card, type NormalRank, type Suit,
 } from './cards'
-import { getCombos, canFormCombo, beats, type Combo, type ComboType } from './combos'
+import { getCombos, getWildLabels, canFormCombo, beats, type Combo, type ComboType } from './combos'
 
 export interface Move { cards: Card[]; combo: Combo }
 
@@ -55,6 +55,8 @@ export function generateMoves(hand: Card[], level: NormalRank): Move[] {
     arr.push(c)
     byPower.set(p, arr)
   }
+  // 没有其他级牌时，两张红桃级牌仍可单独成级对，或作为三带对中的对子。
+  if (wilds.length === 2 && !byPower.has(LEVEL_POWER)) byPower.set(LEVEL_POWER, [])
 
   // 单张
   for (const c of hand) emit(out, [c], level, (k) => k.type === 'single')
@@ -91,12 +93,24 @@ export function generateMoves(hand: Card[], level: NormalRank): Move[] {
       const cards = [...tripleCards, ...pairReal, ...wildsLeft.slice(0, pNeed)]
       emit(out, cards, level, (c) => c.type === 'triple_pair' && c.rank === R)
     }
+    // 上面的分组会跳过与三张同点的级对；两配可以另作非级对子。
+    if (R === LEVEL_POWER && wildsLeft.length === 2) {
+      emit(out, [...tripleCards, ...wildsLeft], level, (c) => c.type === 'triple_pair' && c.rank === R)
+    }
   }
 
   // 顺子 / 连对(木板) / 钢板
   for (let top = 5; top <= 14; top++) {
     const cards = formRun(normals, wilds, top - 4, 5, 1)
-    if (cards) emit(out, cards, level, (c) => c.type === 'straight' && c.rank === top)
+    if (!cards) continue
+    // 贪心若恰好取到天然同花顺，另找一张同点异花牌或一张配，避免漏掉普通顺子。
+    if (!cards.some((c) => isWild(c, level)) && cards.every((c) => c.suit === cards[0].suit)) {
+      const alt = normals.find((c) => c.suit !== cards[0].suit && cards.some((v) => v.rank === c.rank))
+      if (alt) cards[cards.findIndex((c) => c.rank === alt.rank)] = alt
+      else if (wilds.length) cards[0] = wilds[0]
+      else continue
+    }
+    emit(out, cards, level, (c) => c.type === 'straight' && c.rank === top)
   }
   for (let top = 3; top <= 14; top++) {
     const cards = formRun(normals, wilds, top - 2, 3, 2)
@@ -132,9 +146,11 @@ export function generateMoves(hand: Card[], level: NormalRank): Move[] {
     if (m.combo.type === 'straight_flush') {
       extra = `:${m.cards.find((c) => !isWild(c, level))!.suit}`
     } else if (m.combo.type === 'triple_pair') {
-      // 三带二：不同对子不可互替——双副重复牌/同点异花副本各需独立着法
-      const pairCard = m.cards.find((c) => singlePower(c, level) !== m.combo.rank)
-      if (pairCard) extra = `:p${singlePower(pairCard, level)}`
+      // 生成时头三张为三同张，第四张为对子真牌或双配中的第一张。
+      // 不能按第一个异点数去找对子，否则三张中的配会吞掉其他可带的对子。
+      const card = m.cards[3]
+      const pair = isWild(card, level) ? getWildLabels(m.cards, m.combo, level).get(card.id) : card.rank
+      extra = `:p${pair}`
     }
     const key = `${m.combo.type}:${m.combo.rank}:${m.combo.length}${extra}`
     if (seen.has(key)) return false
