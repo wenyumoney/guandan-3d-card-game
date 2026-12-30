@@ -21,6 +21,7 @@ import type { Seat } from './core/deal'
 import type { ServerMessage } from './net/protocol'
 import { defaultTrack, tracks, type MusicTrack } from './audio/tracks'
 import { createAudio } from './audio/audio'
+import type { MusicState } from './audio/WechatMusic'
 import { GameSession } from './app/GameSession'
 import { OnlineSession } from './app/OnlineSession'
 import { loadPrefs, savePrefs, loadStats, DEFAULT_FX_VOLUME, DEFAULT_MUSIC_VOLUME } from './app/prefs'
@@ -50,7 +51,8 @@ function startGame(app: HTMLElement, render: RenderContext) {
   const tweens = new Tweens()
   render.onFrame((dt) => tweens.update(dt))
 
-  const audio = createAudio(() => hud.message('曲目暂不可用，可在设置里点按重试或换曲'))
+  let updateMusic: ((state: MusicState) => void) | undefined
+  const audio = createAudio(() => hud.message('曲目暂不可用，可在设置里点按重试或换曲'), s => updateMusic?.(s))
   const avatars = createAvatarView(render.scene, async model => {
     await Promise.all([render.prepare(model), render.ready])
   })
@@ -161,7 +163,7 @@ function startGame(app: HTMLElement, render: RenderContext) {
 
   // 用点击或键盘手势同步解锁，移动端中断或自动播放被拒后允许下次操作重试。
   const unlock = (event?: Event): void => {
-    if (event?.target instanceof Element && event.target.closest('#front-controls, #btn-mute')) return
+    if (event?.target instanceof Element && event.target.closest('#front-controls, #btn-mute, #btn-retry-music')) return
     if (event instanceof KeyboardEvent && ['Tab','Shift','Control','Alt','Meta'].includes(event.key)) return
     audio.unlock()
     audio.startBgm()
@@ -170,6 +172,61 @@ function startGame(app: HTMLElement, render: RenderContext) {
   window.addEventListener('touchend', unlock, { capture: true, passive: true })
   window.addEventListener('click', unlock, { capture: true })
   window.addEventListener('keydown', unlock, { capture: true })
+
+  // 新开的微信页面可能还没有能激活媒体的手势。保留原静音键，另给音乐一个明确的播放入口。
+  if (audio.retryMusic) {
+    const front = document.createElement('button')
+    front.id = 'front-music'
+    frontControls.insertBefore(front, weather)
+    const retry = document.createElement('button')
+    retry.id = 'btn-retry-music'
+    retry.type = 'button'
+    retry.title = '播放无声时，切换背景音乐的播放方式'
+    app.querySelector('#hud-settings .tracks > span')!.replaceWith(retry)
+    const total = app.querySelector<HTMLInputElement>('#set-vol')!
+    const volume = app.querySelector<HTMLInputElement>('#set-music')!
+    let lastVolume = prefs.musicVolume || DEFAULT_MUSIC_VOLUME
+    let state: MusicState = 'off'
+    updateMusic = s => {
+      state = s
+      const label = audio.isMuted() || !total.valueAsNumber ? '开启声音' : '播放音乐'
+      front.textContent = s === 'off' ? label : s === 'retry' ? '重试音乐' : '暂停音乐'
+      front.setAttribute('aria-pressed', String(s === 'playing' || s === 'backup'))
+      retry.textContent = s === 'off' ? label : s === 'retry' ? '重试音乐'
+        : s === 'backup' ? '切回默认' : '备用播放'
+      retry.dataset.state = s
+    }
+    updateMusic(state)
+    const playMusic = () => {
+      // 仅在明确点播放时恢复零音量。普通进桌、后台切换和重连均尊重已保存的静音选择。
+      if (!total.valueAsNumber) {
+        hud.setVolume(1)
+        audio.setVolume(1)
+        savePrefs({volume: 1})
+      }
+      if (!volume.valueAsNumber) {
+        hud.setMusicVolume(lastVolume)
+        audio.setMusicVolume(lastVolume)
+        savePrefs({musicVolume: lastVolume})
+      }
+      if (audio.isMuted()) { hud.setMuted(false); changeMute(false) }
+      unlock()
+    }
+    front.addEventListener('click', () => {
+      if (state === 'off') playMusic()
+      else if (state === 'retry') audio.retryMusic?.()
+      else {
+        lastVolume = volume.valueAsNumber / 100 || lastVolume
+        hud.setMusicVolume(0)
+        audio.setMusicVolume(0)
+        savePrefs({ musicVolume: 0 })
+      }
+    })
+    retry.addEventListener('click', () => {
+      if (state === 'off') playMusic()
+      else audio.retryMusic?.()
+    })
+  }
 
   // 开局菜单：选难度 → 开始
   const startLocal = (d: Parameters<typeof session.setDifficulty>[0]): void => {

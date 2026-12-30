@@ -3,6 +3,7 @@ import { DEFAULT_MUSIC_VOLUME, DEFAULT_FX_VOLUME } from '../app/prefs'
 import type { Seat } from '../core/deal'
 import { Foley } from './Foley'
 import { Rain } from './Rain'
+import { WechatMusic, type MusicState } from './WechatMusic'
 import { defaultTrack, tracks, type MusicTrack } from './tracks'
 import type { HandGesture } from '../render/HandView'
 
@@ -17,6 +18,7 @@ export interface AudioApi {
   setFxVolume(v: number): void
   setRainVolume(v: number): void
   getMix(): Partial<ReturnType<Foley['getState']> & Rain['state']> & { master: number; music: number; context: AudioContextState | 'idle' }
+  retryMusic?: () => void
   startBgm(): void
   stopBgm(): void
   deal(speed?: number, progress?: () => number): void
@@ -37,7 +39,7 @@ export interface AudioApi {
 
 const clampVolume = (value: number) => Number.isFinite(value) ? Math.max(0, Math.min(value, 1)) : 0
 
-export function createAudio(onMusicError?: () => void): AudioApi {
+export function createAudio(onMusicError?: () => void, onMusicState?: (s: MusicState) => void): AudioApi {
   let ctx: AudioContext | null = null
   let master: GainNode | null = null
   let sounds: Foley | undefined
@@ -55,6 +57,8 @@ export function createAudio(onMusicError?: () => void): AudioApi {
   let musicGain: GainNode | null = null
   let musicNeedsGesture = false
   let nativeMusic = false
+  const wechat = /MicroMessenger/i.test(navigator.userAgent)
+    ? new WechatMusic(() => ctx, state => onMusicState?.(state)) : undefined
 
   const masterGain = (): number => muted || document.hidden ? 0 : 0.9 * volume
 
@@ -109,6 +113,10 @@ export function createAudio(onMusicError?: () => void): AudioApi {
   }
 
   function syncMusic(): void {
+    if (wechat) {
+      wechat.mix(chosenTrack, bgmOn ? masterGain() * musicVolume : 0)
+      return
+    }
     if (!bgmOn || (!nativeMusic && (!ctx || !master || ctx.state === 'closed')) || !masterGain() || !musicVolume) {
       music?.pause()
       return
@@ -159,6 +167,11 @@ export function createAudio(onMusicError?: () => void): AudioApi {
   }
 
   function setMusicTrack(next: MusicTrack): void {
+    if (wechat) {
+      chosenTrack = next
+      syncMusic()
+      return
+    }
     if (chosenTrack === next && !music?.error) return
     chosenTrack = next
     if (switchTimer !== undefined) clearTimeout(switchTimer)
@@ -223,10 +236,14 @@ export function createAudio(onMusicError?: () => void): AudioApi {
   })
 
   function unlock(): void {
-    if (!ensure()) return
+    if (!ensure() && !wechat) return
     resumeContext()
     sounds?.retry()
     rain?.retry()
+    if (wechat) {
+      wechat.retry()
+      return
+    }
     musicNeedsGesture = false
     if (!music || music.paused) syncMusic()
   }
@@ -238,6 +255,7 @@ export function createAudio(onMusicError?: () => void): AudioApi {
 
   return {
     unlock,
+    retryMusic: wechat ? () => { ensure(); resumeContext(); wechat.retry(true) } : undefined,
     setMuted(m) {
       muted = m
       syncMix()
@@ -263,8 +281,8 @@ export function createAudio(onMusicError?: () => void): AudioApi {
     getMix: () => ({
       ...sounds?.getState(),
       ...rain?.state,
-      master: master?.gain.value ?? (nativeMusic ? masterGain() : 0),
-      music: musicGain?.gain.value ?? (nativeMusic && music ? musicVolume : 0),
+      master: master?.gain.value ?? (nativeMusic || wechat ? masterGain() : 0),
+      music: musicGain?.gain.value ?? (wechat || (nativeMusic && music) ? musicVolume : 0),
       context: ctx?.state ?? 'idle',
     }),
     startBgm() {
@@ -274,7 +292,7 @@ export function createAudio(onMusicError?: () => void): AudioApi {
     },
     stopBgm() {
       bgmOn = false
-      music?.pause()
+      syncMusic()
     },
     deal(speed = 1, progress) {
       if (musicGain && ctx) {

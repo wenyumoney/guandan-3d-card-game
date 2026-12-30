@@ -1,0 +1,254 @@
+import { expect, test, type Page } from '@playwright/test'
+
+test.use({
+  viewport: { width: 844, height: 390 }, isMobile: true, hasTouch: true,
+  userAgent: 'Mozilla/5.0 (Linux; Android 12; HUAWEI; wv) AppleWebKit/537.36 ' +
+    '(KHTML, like Gecko) Version/4.0 Chrome/109.0.0.0 Mobile Safari/537.36 MicroMessenger/8.0',
+})
+
+const player = (page: Page) => page.locator('#table-bgm')
+async function playing(page: Page) {
+  await expect(player(page)).toHaveCount(1)
+  await expect(player(page)).toHaveJSProperty('paused', false)
+  await expect.poll(() => player(page).evaluate((el: HTMLAudioElement) => el.currentTime)).toBeGreaterThan(.15)
+}
+
+test('微信媒体节点持续报错时，联机入口仍能播放背景音乐', async ({ page }) => {
+  await page.addInitScript(() => {
+    AudioContext.prototype.createMediaElementSource = () => {
+      throw new DOMException('无法接入媒体节点', 'InvalidStateError')
+    }
+  })
+  await page.goto('/')
+  await page.locator('.menu-online').tap()
+  await playing(page)
+})
+
+test('微信混音器无法启动时，配乐可静音、换曲并在后台暂停', async ({ page }) => {
+  const errors: string[] = []
+  page.on('pageerror', e => errors.push(e.message))
+  await page.addInitScript(() => {
+    const unavailable = new Proxy(AudioContext, {
+      construct() { throw new DOMException('混音器不可用', 'NotSupportedError') },
+    })
+    Object.assign(window, { AudioContext: unavailable, webkitAudioContext: unavailable })
+  })
+  await page.goto('/')
+  await page.locator('.menu-start').tap()
+  await playing(page)
+  const music = player(page)
+  await page.locator('#btn-mute').tap()
+  await expect(music).toHaveJSProperty('paused', true)
+  await page.locator('#btn-mute').tap()
+  await playing(page)
+  await page.locator('#btn-settings').tap()
+  await page.locator('[data-track=night]').tap()
+  await expect(music).toHaveJSProperty('currentSrc', new URL('/audio/night-table.mp3', page.url()).href)
+  await playing(page)
+  await page.locator('#set-music').fill('0')
+  await expect(music).toHaveJSProperty('paused', true)
+  await page.locator('#set-music').fill('40')
+  await playing(page)
+  const volume = () => music.evaluate((el: HTMLAudioElement) => el.volume)
+  const before = await volume()
+  expect(before).toBeGreaterThan(0)
+  await page.locator('#set-vol').fill('50')
+  await expect.poll(volume).toBeCloseTo(before / 2, 2)
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'hidden', { value: true, configurable: true })
+    document.dispatchEvent(new Event('visibilitychange'))
+  })
+  await expect(music).toHaveJSProperty('paused', true)
+  await page.evaluate(() => {
+    Reflect.deleteProperty(document, 'hidden')
+    document.dispatchEvent(new Event('visibilitychange'))
+  })
+  await playing(page)
+  await expect(page.locator('audio')).toHaveCount(1)
+  expect(errors).toEqual([])
+})
+
+test('微信媒体节点输出全零时，单独采集原生背景音乐仍有真实波形', async ({ page }) => {
+  await page.addInitScript(() => {
+    localStorage.setItem('guandan.prefs', JSON.stringify({ musicVolume: .5, fxVolume: 0, rainVolume: 0 }))
+    // 模拟桥接成功但无信号。即使此时媒体进度在走，绑定该节点的曲目仍听不到。
+    const attach = AudioContext.prototype.createMediaElementSource
+    AudioContext.prototype.createMediaElementSource = function (el) {
+      const source = attach.call(this, el)
+      const silent = this.createGain()
+      silent.gain.value = 0
+      source.connect(silent)
+      el.setAttribute('data-silent-route', 'yes')
+      return silent as unknown as MediaElementAudioSourceNode
+    }
+  })
+  await page.goto('/')
+  await page.locator('.menu-online').tap()
+  await playing(page)
+  const music = player(page)
+  await expect(music).not.toHaveAttribute('data-silent-route', 'yes')
+  await expect(music).toHaveJSProperty('muted', false)
+  // 单独从此媒体元素读解码波形，既不采集麦克风，也不含牌局和雨声总线。
+  const rms = await music.evaluate(async (el: HTMLAudioElement) => {
+    const stream = (el as HTMLAudioElement & { captureStream(): MediaStream }).captureStream()
+    const ctx = new AudioContext()
+    try {
+      const meter = ctx.createAnalyser()
+      ctx.createMediaStreamSource(stream).connect(meter)
+      await ctx.resume()
+      const buffer = new Float32Array(meter.fftSize)
+      const end = performance.now() + 5000
+      let peak = 0
+      do {
+        await new Promise(resolve => setTimeout(resolve, 60))
+        meter.getFloatTimeDomainData(buffer)
+        peak = Math.max(peak, Math.sqrt(buffer.reduce((sum, v) => sum + v * v, 0) / buffer.length))
+      } while (peak < .001 && performance.now() < end)
+      return peak
+    } finally {
+      for (const track of stream.getTracks()) track.stop()
+      await ctx.close()
+    }
+  })
+  expect(rms).toBeGreaterThan(.0001)
+})
+
+test('微信原生播放被拒，备用播放只有配乐信号，静音和回前台不叠音', async ({page}) => {
+  await page.addInitScript(() => {
+    localStorage.setItem('guandan.prefs', JSON.stringify({fxVolume:0, rainVolume:0}))
+    const play = HTMLMediaElement.prototype.play
+    HTMLMediaElement.prototype.play = function() {
+      if (this.id === 'table-bgm') return Promise.reject(new DOMException('播放被拒', 'NotAllowedError'))
+      return play.call(this)
+    }
+    const connect = AudioNode.prototype.connect
+    const meters: AnalyserNode[] = []
+    AudioNode.prototype.connect = new Proxy(connect, {
+      apply(fn, node: AudioNode, args) {
+        if (args[0] === node.context.destination) {
+          const meter = node.context.createAnalyser()
+          Reflect.apply(fn,node,[meter])
+          meters.push(meter)
+        }
+        return Reflect.apply(fn,node,args)
+      },
+    })
+    Object.assign(window, { sounding: () => meters.filter(meter => {
+      const samples = new Float32Array(meter.fftSize)
+      meter.getFloatTimeDomainData(samples)
+      return samples.some(x => Math.abs(x) > .001)
+    }).length })
+  })
+  const errors: string[] = []
+  page.on('pageerror', e => errors.push(e.message))
+  const voices = () => page.evaluate(() => (window as unknown as {sounding(): number}).sounding())
+  await page.goto('/')
+  await page.locator('.menu-start').tap()
+  await expect(page.locator('#btn-retry-music')).toHaveAttribute('data-state','backup')
+  await expect.poll(voices).toBe(1)
+  await expect(player(page)).toHaveCount(0)
+  await page.locator('#btn-mute').tap()
+  await expect.poll(voices).toBe(0)
+  await page.locator('#btn-mute').tap()
+  await expect.poll(voices).toBe(1)
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'hidden', {value:true, configurable:true})
+    document.dispatchEvent(new Event('visibilitychange'))
+  })
+  await expect.poll(voices).toBe(0)
+  await page.evaluate(() => {
+    Reflect.deleteProperty(document,'hidden')
+    document.dispatchEvent(new Event('visibilitychange'))
+  })
+  await expect.poll(voices).toBe(1)
+  await page.locator('#btn-settings').tap()
+  await page.locator('#set-music').fill('0')
+  await expect.poll(voices).toBe(0)
+  expect(errors).toEqual([])
+})
+
+test('微信播放请求一直挂起，连续触控也能在限时后自动切换', async ({page}) => {
+  await page.addInitScript(() => {
+    const play = HTMLMediaElement.prototype.play
+    HTMLMediaElement.prototype.play = function() {
+      if (this.id === 'table-bgm') {
+        document.body.dataset.attempts = String(Number(document.body.dataset.attempts || 0) + 1)
+        return new Promise<void>(() => {})
+      }
+      return play.call(this)
+    }
+  })
+  await page.goto('/')
+  await page.locator('.menu-start').tap()
+  await page.locator('#btn-settings').tap()
+  await expect(page.locator('body')).toHaveAttribute('data-attempts','1')
+  await expect(page.locator('#btn-retry-music')).toHaveAttribute('data-state','backup', {timeout: 13000})
+  await expect(player(page)).toHaveCount(0)
+})
+
+test('微信首页明确开启音乐并在设置里手动切换两种播放器', async ({page},info) => {
+  await page.addInitScript(() => {
+    localStorage.setItem('guandan.prefs', JSON.stringify({muted:true,volume:0,musicVolume:0,fxVolume:0}))
+  })
+  await page.setViewportSize({width: 360,height: 780})
+  await page.goto('/')
+  await page.locator('.menu-online').tap()
+  await expect(player(page)).toHaveCount(0)
+  await page.locator('#btn-back').tap()
+  await expect(page.locator('#front-music')).toHaveText('开启声音')
+  await page.screenshot({path:info.outputPath('music-start.png')})
+  await page.locator('#front-music').tap()
+  await playing(page)
+  await expect(page.locator('#front-music')).toHaveAttribute('aria-pressed','true')
+  await page.locator('#front-music').tap()
+  await expect(player(page)).toHaveJSProperty('paused',true)
+  await page.locator('#front-music').tap()
+  await playing(page)
+  await page.locator('.menu-start').tap()
+  await page.locator('#btn-settings').tap()
+  const retry = page.locator('#btn-retry-music')
+  await expect(retry).toHaveText('备用播放')
+  await page.screenshot({path:info.outputPath('music-settings.png')})
+  await retry.tap()
+  await expect(retry).toHaveText('切回默认')
+  await expect(player(page)).toHaveCount(0)
+  await retry.tap()
+  await playing(page)
+  await expect(retry).toHaveText('备用播放')
+  const prefs = await page.evaluate(() => JSON.parse(localStorage.getItem('guandan.prefs')!))
+  expect(prefs).toMatchObject({muted:false,volume:1,fxVolume:0})
+  expect(prefs.musicVolume).toBeGreaterThan(0)
+})
+
+test('微信备用曲目载入期间静音，迟到的响应不会在后台或静音时出声', async ({page}) => {
+  let release!: () => void
+  const held = new Promise<void>(resolve => { release = resolve })
+  let buffered = false
+  await page.route('**/audio/misty-bridge.mp3', async route => {
+    if (route.request().resourceType() === 'fetch') {
+      buffered = true
+      await held
+    }
+    await route.continue().catch(() => {})
+  })
+  try {
+    await page.goto('/')
+    await page.locator('.menu-start').tap()
+    await playing(page)
+    await page.locator('#btn-settings').tap()
+    const retry = page.locator('#btn-retry-music')
+    await retry.tap()
+    await expect.poll(() => buffered).toBe(true)
+    await page.locator('#set-music').fill('0')
+    release()
+    await expect(retry).toHaveAttribute('data-state','off')
+    await page.locator('[data-track=night]').tap()
+    await expect(player(page)).toHaveCount(0)
+    await expect(retry).toHaveAttribute('data-state','off')
+    await page.locator('#set-music').fill('40')
+    await expect(retry).toHaveAttribute('data-state','backup')
+    await retry.tap()
+    await playing(page)
+    await expect(player(page)).toHaveAttribute('src','/audio/night-table.mp3')
+  } finally { release() }
+})

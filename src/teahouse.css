@@ -280,6 +280,16 @@ button[aria-pressed="true"] .sound-on, button[aria-pressed="false"] .sound-off {
 #front-controls #front-rejoin:hover { background: #ffe1a4; }
 #app:has(#menu.viewing) #front-rejoin { display: none; }
 #front-audio { width: var(--key); padding: 0; }
+#front-controls #front-music {
+  padding: 0 12px; white-space: nowrap; font: 600 14px/1.2 "Microsoft YaHei",sans-serif;
+  color: #ffdfa5; border-color: #dfb261;
+}
+#front-controls #front-music[aria-pressed="true"] { color: #d0f3ec; background: #164844e8; border-color: #83c6be; }
+#hud #hud-settings .tracks #btn-retry-music { color: #ffdfa5; border-color: #ba995d88; }
+@container (max-width: 460px) {
+  #hud-settings header:has(#btn-retry-music) strong { display: none; }
+  #front-controls #front-music { padding: 0 6px; font-size: 13px; }
+}
 #front-rain { padding: 0 1.1em; gap: .46em; font: 600 clamp(13px,1.9cqh,19px) KaiTi,serif; letter-spacing: .08em; }
 #front-controls #front-rain[aria-pressed="true"] { color: #dafbff; background: #1e565c; border-color: #aeede68a; }
 @container (max-height: 420px) or (max-width: 710px) {
