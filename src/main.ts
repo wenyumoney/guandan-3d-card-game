@@ -47,7 +47,6 @@ function mount(app: HTMLElement) {
 }
 
 function startGame(app: HTMLElement, render: RenderContext) {
-  watchGraphics(app, render.domElement)
   const tweens = new Tweens()
   render.onFrame((dt) => tweens.update(dt))
 
@@ -62,6 +61,7 @@ function startGame(app: HTMLElement, render: RenderContext) {
   render.onFrame((dt) => avatars.update(dt, tweens.timeScale))
   const hud = createHud(app)
   let online: OnlineSession | undefined
+  watchGraphics(app, render.domElement, () => !!online && !!recentTable())
   hud.onView(on => render.inspect(on))
   hud.onLeave(() => {
     online?.destroy()

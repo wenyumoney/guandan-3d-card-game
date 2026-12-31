@@ -1,5 +1,6 @@
 import { test, expect, type Page } from '@playwright/test'
 import { interruptGraphics } from './interruptGraphics'
+import type { ServerMessage } from '../src/net/protocol'
 
 type State = {
   quality: string
@@ -101,3 +102,66 @@ for (const touch of [false, true]) {
     })
   })
 }
+
+test.describe('内置浏览器长时间丢失 3D 画面', () => {
+  test.use({
+    viewport: { width: 412, height: 915 }, isMobile: true, hasTouch: true, deviceScaleFactor: 2,
+    userAgent: 'Mozilla/5.0 (Linux; Android 12; HUAWEI; wv) AppleWebKit/537.36 Chrome/87.0.4280.141 Mobile Safari/537.36 MicroMessenger/8.0',
+  })
+
+  test('重新加载并回到原桌时取回同一副手牌', async ({ page }) => {
+    const errors: string[] = []
+    page.on('pageerror', err => errors.push(err.message))
+    const hands: string[][] = []
+    page.on('websocket', socket => {
+      if (new URL(socket.url()).port !== '8787') return
+      socket.on('framereceived', ({payload}) => {
+        const message: ServerMessage = JSON.parse(payload.toString())
+        if (message.type === 'game_start' || message.type === 'game_sync') {
+          hands.push(message.hand.map(card => card.id).sort())
+        }
+      })
+    })
+    await page.goto('/')
+    await page.locator('.menu-online').tap()
+    await page.locator('#player-name').fill('画面恢复')
+    await page.locator('#btn-create').tap()
+    const room = page.locator('#room-code-display')
+    await expect(room).toHaveText(/^\d{4}$/)
+    const code = await room.innerText()
+    await page.locator('#seat-0').tap()
+    await page.locator('#btn-start').tap()
+    const liveRoom = page.locator('#hud-room-code')
+    const handReady = () => page.waitForFunction(() => {
+      const d = window.__THREE_GAME_DIAGNOSTICS__!() as State & { layout: { hand: { valid: boolean } } }
+      return !d.handDealing && d.layout.hand.valid
+    })
+    await expect(liveRoom).toHaveText('房间 ' + code)
+    await handReady()
+    expect(hands).toHaveLength(1)
+    expect(hands[0]).toHaveLength(27)
+    // 只模拟上下文回收，不派发恢复事件。房间和手牌使用本机 WebSocket。
+    const supported = await page.evaluate(() => {
+      const gl = document.querySelector('canvas')!.getContext('webgl2')!
+      const ext = gl.getExtension('WEBGL_lose_context')
+      ext?.loseContext()
+      return !!ext
+    })
+    expect(supported).toBe(true)
+    const status = page.locator('.graphics-status')
+    await expect(status).toContainText('正在恢复 3D 画面')
+    const reload = status.getByRole('button', { name: '重新加载' })
+    await expect(reload).toBeVisible()
+    await expect(status).toContainText('回到原来的牌桌')
+    await reload.tap()
+    const rejoin = page.locator('#front-rejoin')
+    await expect(rejoin).toContainText(code)
+    await rejoin.tap()
+    await expect(status).toHaveCount(0)
+    await expect(liveRoom).toHaveText('房间 ' + code)
+    await handReady()
+    expect(hands).toHaveLength(2)
+    expect(hands[1]).toEqual(hands[0])
+    expect(errors).toEqual([])
+  })
+})

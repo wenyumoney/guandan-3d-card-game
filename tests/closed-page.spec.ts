@@ -15,7 +15,7 @@ test('微信关闭后从首页和同桌邀请确认续局，主动离桌后不�
   const errors: string[] = []
   const guests: { ws: WebSocket; log: ServerMessage[] }[] = []
   let active: BrowserContext | undefined
-  const open = async (path: string, profile = 'owner') => {
+  const open = async (path: string, profile = 'owner', dropFirstSync = false) => {
     active = await chromium.launchPersistentContext(info.outputPath(profile), {
       executablePath: localChromium, baseURL, headless: true,
       viewport: { width: 412, height: 915 }, isMobile: true, hasTouch: true,
@@ -26,16 +26,39 @@ test('微信关闭后从首页和同桌邀请确认续局，主动离桌后不�
     const log: ServerMessage[] = []
     const joins: { code: string; authenticated: boolean }[] = []
     page.on('pageerror', e => errors.push(e.message))
-    page.on('websocket', ws => {
-      if (new URL(ws.url()).port !== '8787') return
-      ws.on('framesent', ({ payload }) => {
-        const m: ClientMessage = JSON.parse(payload.toString())
-        if (m.type === 'join_room') joins.push({ code: m.roomCode, authenticated: !!m.resumeToken })
+    const recordJoin = (payload: string | Buffer) => {
+      const m: ClientMessage = JSON.parse(payload.toString())
+      if (m.type === 'join_room') joins.push({ code: m.roomCode, authenticated: !!m.resumeToken })
+    }
+    let dropped: ServerMessage | undefined
+    if (dropFirstSync) {
+      // 使用真实服务端已构造的快照触发一次断线，模拟客户端在确认回座前失去网络。
+      await page.routeWebSocket(/:8787(?:\/|$)/, client => {
+        const server = client.connectToServer()
+        client.onMessage(payload => {
+          recordJoin(payload)
+          server.send(payload)
+        })
+        server.onMessage(async payload => {
+          const m: ServerMessage = JSON.parse(payload.toString())
+          if (m.type === 'game_sync' && !dropped) {
+            dropped = m
+            await client.close({ code: 1012 })
+            return
+          }
+          log.push(m)
+          client.send(payload)
+        })
       })
-      ws.on('framereceived', ({ payload }) => log.push(JSON.parse(payload.toString())))
-    })
+    } else {
+      page.on('websocket', ws => {
+        if (new URL(ws.url()).port !== '8787') return
+        ws.on('framesent', ({ payload }) => recordJoin(payload))
+        ws.on('framereceived', ({ payload }) => log.push(JSON.parse(payload.toString())))
+      })
+    }
     await page.goto(path)
-    return { page, log, joins, context: active }
+    return { page, log, joins, context: active, get dropped() { return dropped } }
   }
 
   const send = (ws: WebSocket, msg: ClientMessage) => ws.send(JSON.stringify(msg))
@@ -117,17 +140,21 @@ test('微信关闭后从首页和同桌邀请确认续局，主动离桌后不�
         await outsider.context.close()
       }
 
-      phone = await open(path)
+      const dropFirstSync = path === '/'
+      phone = await open(path, 'owner', dropFirstSync)
       const entry = phone.page.locator('#front-rejoin')
       await expect(entry).toContainText(code)
       expect(phone.joins).toEqual([])
       expect(hostStatus(true)).toBe(true)
       await entry.tap()
+      if (dropFirstSync) await expect(phone.page.locator('#lobby-status')).toContainText('正在重试恢复原座位')
       await expect(phone.page.locator('#hud-room-code')).toHaveText('房间 ' + code)
-      expect(phone.joins).toEqual([{ code, authenticated: true }])
+      const expectedJoin = { code, authenticated: true }
+      expect(phone.joins).toEqual(dropFirstSync ? [expectedJoin, expectedJoin] : [expectedJoin])
       await expect.poll(() => hostStatus(false)).toBe(true)
       const syncs = frames(phone.log, 'game_sync')
       expect(syncs).toHaveLength(1)
+      expect(phone.dropped).toEqual(dropFirstSync ? syncs[0] : undefined)
       expect(syncs[0]).toMatchObject({
         roomCode: code, playerId: id, localSeat: 0, level: deal.level,
         currentTurn: next.seat, table: next.table, handCounts: counts,

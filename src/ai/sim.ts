@@ -4,9 +4,9 @@
 // 同一副想象牌局评完所有候选（公共随机数降方差）；deadline 截断保预算。
 
 import {
-  makeDeck, isJoker, isWild, singlePower, straightValue,
+  isJoker, isWild, singlePower, straightValue,
   LEVEL_POWER, SMALL_JOKER_POWER, BIG_JOKER_POWER,
-  type Card, type NormalRank, type Suit,
+  type Card, type NormalRank,
 } from '../core/cards'
 import { beats, getCombos, isBomb, bombTier, type Combo, type ComboType } from '../core/combos'
 import { generateMoves, generateBeating, type Move } from '../core/moves'
@@ -15,7 +15,10 @@ import { SEATS, partnerOf, teamOf, type Seat } from '../core/deal'
 import { levelGain } from '../core/scoring'
 import { mulberry32, shuffleInPlace } from '../core/rng'
 import { type AIContext } from './ai'
-import { counterBomb, economicalMoves } from './tactics'
+import { counterBomb, economicalMoves, finishAfterPartner } from './tactics'
+import { remainingCards } from './memory'
+
+export { remainingCards } from './memory'
 
 export interface SimOptions {
   deadlineMs?: number // 决策总预算（默认 220ms，在 GameSession 700ms 出牌延时窗口内）
@@ -25,33 +28,6 @@ export interface SimOptions {
 
 const byStrength = (a: Move, b: Move): number =>
   a.combo.rank - b.combo.rank || a.combo.length - b.combo.length
-
-// —— 记牌：整副牌减去已见（打出 + 自己手牌）＝未见牌（合成 id，仅模拟内用） ——
-function keyOf(suit: Suit | 'JOKER', rank: string): string {
-  return suit === 'JOKER' ? `J-${rank}` : `${suit}-${rank}`
-}
-
-export function remainingCards(ctx: AIContext): Card[] {
-  const counts = new Map<string, number>()
-  for (const c of makeDeck()) counts.set(keyOf(c.suit, c.rank), (counts.get(keyOf(c.suit, c.rank)) ?? 0) + 1)
-  for (const c of [...(ctx.seen ?? []), ...ctx.hand]) {
-    const k = keyOf(c.suit, c.rank)
-    const v = counts.get(k) ?? 0
-    if (v > 0) counts.set(k, v - 1)
-  }
-  const out: Card[] = []
-  let id = 0
-  for (const [k, n] of counts) {
-    for (let i = 0; i < n; i++) {
-      if (k.startsWith('J-')) out.push({ id: `r${id++}`, suit: 'JOKER', rank: k.slice(2) as 'sj' | 'bj' })
-      else {
-        const dash = k.indexOf('-')
-        out.push({ id: `r${id++}`, suit: k.slice(0, dash) as Suit, rank: k.slice(dash + 1) as NormalRank })
-      }
-    }
-  }
-  return out
-}
 
 /** 确定化：未见牌随机发给另外三家（按各家剩余张数），自己座位放真实手牌。 */
 export function dealUnseen(ctx: AIContext, rng: () => number): Card[][] {
@@ -71,6 +47,8 @@ const PRUNE_LIMIT = 8 // 总候选上限（压预算集中到少量候选，提�
 const PRUNE_STRONG_TYPES = new Set<ComboType>(['single', 'pair', 'triple', 'bomb', 'straight_flush'])
 
 export function pruneCandidates(ctx: AIContext): (Move | null)[] {
+  const finish = finishAfterPartner(ctx)
+  if (finish) return [finish]
   let all = economicalMoves(ctx, ctx.table
     ? generateBeating(ctx.hand, ctx.level, ctx.table)
     : generateMoves(ctx.hand, ctx.level))

@@ -102,6 +102,9 @@ export function createAudio(onMusicError?: () => void, onMusicState?: (s: MusicS
       rain = new Rain(audio, output)
       master = output
       ctx = audio
+      audio.addEventListener('statechange', () => {
+        if (ctx === audio) wechat?.contextChanged()
+      })
       nativeMusic = typeof audio.createMediaElementSource !== 'function'
     } catch {
       void audio?.close?.()?.catch(() => {})

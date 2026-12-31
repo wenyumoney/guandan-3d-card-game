@@ -26,10 +26,12 @@ export function offerGraphicsRetry(app: HTMLElement, retry: () => void) {
   button.focus({preventScroll: true})
 }
 
-export function watchGraphics(app: HTMLElement, canvas: HTMLCanvasElement) {
+export function watchGraphics(app: HTMLElement, canvas: HTMLCanvasElement, canRejoin: () => boolean) {
   let layer: HTMLElement | undefined
+  let recoveryTimer: ReturnType<typeof setTimeout> | undefined
   // 画面尚未恢复时拦截快捷键，避免玩家对着空白牌桌误出牌。
   const block = (e: KeyboardEvent) => {
+    if (e.target instanceof Node && layer?.contains(e.target)) return
     if (e.ctrlKey || e.metaKey || e.altKey || ![' ', 'Enter', 'h', 'Escape'].includes(e.key)) return
     e.preventDefault()
     e.stopImmediatePropagation()
@@ -37,12 +39,25 @@ export function watchGraphics(app: HTMLElement, canvas: HTMLCanvasElement) {
   canvas.addEventListener('webglcontextlost', e => {
     e.preventDefault()
     if (layer) return
-    layer = notice(app, '正在恢复 3D 画面', '请保留此页面。可以关闭其他占用图形资源的应用，画面恢复后会自动返回。')
+    const status = notice(app, '正在恢复 3D 画面', '请保留此页面。可以关闭其他占用图形资源的应用，画面恢复后会自动返回。')
+    layer = status
     window.addEventListener('keydown', block, true)
+    recoveryTimer = setTimeout(() => {
+      status.querySelector('p')!.textContent = canRejoin()
+        ? '画面恢复后会自动返回。也可以重新加载，从首页回到原来的牌桌。'
+        : '画面恢复后会自动返回。重新加载会回到首页，当前单机牌局将结束。'
+      const reload = document.createElement('button')
+      reload.textContent = '重新加载'
+      reload.onclick = () => location.reload()
+      status.append(reload)
+    }, 5000)
   })
   canvas.addEventListener('webglcontextrestored', () => {
+    clearTimeout(recoveryTimer)
+    const focused = layer?.contains(document.activeElement)
     layer?.remove()
     layer = undefined
     window.removeEventListener('keydown', block, true)
+    if (focused) canvas.focus({ preventScroll: true })
   })
 }

@@ -154,6 +154,7 @@ it('全新页面只在明确回座时发送设备凭证，临时失败保留，�
   vi.stubGlobal('sessionStorage', undefined)
   expect(recentTable()?.code).toBe(roomCode)
   const fresh = new ClientTransport('ws://localhost')
+  fresh.setPlayerName(join.playerName)
   const opening = fresh.connect()
   const socket = sockets[2]
   socket.open()
@@ -165,9 +166,47 @@ it('全新页面只在明确回座时发送设备凭证，临时失败保留，�
   expect(socket.sent[1]).toEqual(join)
   socket.receive({type:'error',message:'服务器正在恢复，请稍后重试'})
   expect(recentTable()?.code).toBe(roomCode)
-  fresh.send(join)
-  socket.receive({type:'error',message:'座位保留已到期，请重新加入房间'})
+  await vi.advanceTimersByTimeAsync(2_000)
+  expect(sockets).toHaveLength(4)
+  const retry = sockets[3]
+  retry.open()
+  expect(retry.sent).toEqual([join])
+  retry.receive({type:'error',message:'座位保留已到期，请重新加入房间'})
   expect(recentTable()).toBeUndefined()
   expect(device.size).toBe(0)
   fresh.disconnect()
+})
+
+it.each(['断线', '等待超时', '服务暂不可用'])('全新页面的首个回座请求遇到%s时可自动恢复', async failure => {
+  transport.disconnect()
+  const fresh = new ClientTransport('ws://localhost')
+  const received = vi.fn()
+  const state = vi.fn()
+  fresh.onMessage(received)
+  fresh.onConnectionChange(state)
+  fresh.setPlayerName(join.playerName)
+  const opening = fresh.connect()
+  const first = sockets.at(-1)!
+  first.open()
+  await opening
+  try {
+    fresh.send(join)
+    expect(first.sent).toEqual([join])
+    if (failure === '断线') first.finish()
+    else if (failure === '服务暂不可用') first.receive({type: 'error', message: '服务器正在恢复，请稍后重试'})
+    else first.receive({type: 'pong'})
+    await vi.advanceTimersByTimeAsync(failure === '等待超时' ? 12_000 : 2_000)
+    expect(state).toHaveBeenLastCalledWith('reconnecting')
+    const retry = sockets.at(-1)!
+    retry.open()
+    expect(retry.sent).toEqual([join])
+    first.receive({...sync, hand: []})
+    expect(fresh.connected).toBe(false)
+    retry.receive(sync)
+    expect(fresh.playerId).toBe(playerId)
+    expect(fresh.connected).toBe(true)
+    expect(received.mock.calls.filter(([m]) => m.type === 'game_sync')).toEqual([[sync]])
+  } finally {
+    fresh.disconnect()
+  }
 })

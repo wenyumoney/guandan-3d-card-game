@@ -167,6 +167,72 @@ test('微信原生播放被拒，备用播放只有配乐信号，静音和回�
   expect(errors).toEqual([])
 })
 
+// 用真实解码器和媒体元素，模拟手机 Web Audio 晚于原生播放出错才变为 running。
+async function deferWechatContext(page: Page) {
+  await page.addInitScript(() => {
+    const state = Object.getOwnPropertyDescriptor(BaseAudioContext.prototype, 'state')!
+    let context: AudioContext | undefined
+    let ready = true
+    Object.defineProperty(AudioContext.prototype, 'state', {
+      ...state,
+      get(this: AudioContext) {
+        context = this
+        const actual = state.get!.call(this)
+        return actual === 'running' && !ready ? 'suspended' : actual
+      },
+    })
+    Object.assign(globalThis, { setWechatContextReady(value: boolean) {
+      ready = value
+      context?.dispatchEvent(new Event('statechange'))
+    } })
+  })
+  return (ready: boolean) => page.evaluate(value => {
+    const browser = window as unknown as { setWechatContextReady(ready: boolean): void }
+    browser.setWechatContextReady(value)
+  }, ready)
+}
+
+test('微信原生播放先失败，稍晚恢复的混音器自动接续备用播放', async ({ page }) => {
+  const contextReady = await deferWechatContext(page)
+  await page.addInitScript(() => {
+    const original = HTMLMediaElement.prototype.play
+    HTMLMediaElement.prototype.play = function() {
+      if (this.id === 'table-bgm') return Promise.reject(new DOMException('原生播放不可用', 'NotAllowedError'))
+      return original.call(this)
+    }
+  })
+  await page.goto('/')
+  await contextReady(false)
+  await page.locator('#front-music').tap()
+  await expect(page.locator('#front-music')).toHaveText('重试音乐')
+  await contextReady(true)
+  await expect(page.locator('#front-music')).toHaveText('暂停音乐')
+  await expect(player(page)).toHaveCount(0)
+})
+
+test('微信备用播放在回前台后等待混音器恢复，保留播放方式', async ({ page }) => {
+  const contextReady = await deferWechatContext(page)
+  await page.goto('/')
+  await page.locator('.menu-start').tap()
+  await playing(page)
+  await page.locator('#btn-settings').tap()
+  const retry = page.locator('#btn-retry-music')
+  await retry.tap()
+  await expect(retry).toHaveAttribute('data-state', 'backup')
+  const visibility = (hidden: boolean) => page.evaluate(isHidden => {
+    Object.defineProperty(document, 'hidden', { value: isHidden, configurable: true })
+    document.dispatchEvent(new Event('visibilitychange'))
+  }, hidden)
+  await visibility(true)
+  await expect(retry).toHaveAttribute('data-state', 'off')
+  await contextReady(false)
+  await visibility(false)
+  await expect(player(page)).toHaveCount(0)
+  await contextReady(true)
+  await expect(retry).toHaveAttribute('data-state', 'backup')
+  await expect(player(page)).toHaveCount(0)
+})
+
 test('微信播放请求一直挂起，连续触控也能在限时后自动切换', async ({page}) => {
   await page.addInitScript(() => {
     const play = HTMLMediaElement.prototype.play
@@ -238,6 +304,34 @@ test('微信首页明确开启音乐并在设置里手动切换两种播放器',
   const prefs = await page.evaluate(() => JSON.parse(localStorage.getItem('guandan.prefs')!))
   expect(prefs).toMatchObject({muted:false,volume:1,fxVolume:0})
   expect(prefs.musicVolume).toBeGreaterThan(0)
+})
+
+test('微信重新打开页面时记住手动选择的播放器，等触控后才播放', async ({ context, page }) => {
+  const openAndEnter = async (p: Page) => {
+    await p.goto('/')
+    await expect(p.locator('#front-music')).toHaveAttribute('aria-pressed', 'false')
+    await expect(player(p)).toHaveCount(0)
+    await p.locator('.menu-start').tap()
+  }
+  await openAndEnter(page)
+  await playing(page)
+  await page.locator('#btn-settings').tap()
+  await page.locator('#btn-retry-music').tap()
+  await expect(page.locator('#btn-retry-music')).toHaveAttribute('data-state', 'backup')
+  await page.close()
+
+  const reopened = await context.newPage()
+  await openAndEnter(reopened)
+  await expect(reopened.locator('#btn-retry-music')).toHaveAttribute('data-state', 'backup')
+  await expect(player(reopened)).toHaveCount(0)
+  await reopened.locator('#btn-settings').tap()
+  await reopened.locator('#btn-retry-music').tap()
+  await playing(reopened)
+  await reopened.close()
+
+  const defaultPlayer = await context.newPage()
+  await openAndEnter(defaultPlayer)
+  await playing(defaultPlayer)
 })
 
 test('微信备用曲目载入期间静音，迟到的响应不会在后台或静音时出声', async ({page}) => {

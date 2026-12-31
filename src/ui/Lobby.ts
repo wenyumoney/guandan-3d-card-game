@@ -116,6 +116,9 @@ export function createLobby(root: HTMLElement, opts: LobbyOpts): void {
     $connBadge.className = `conn-badge ${state}`
     $connBadge.textContent = CONN_TEXT[state] ?? '● 未知'
     if (state === 'disconnected' && waiting !== undefined) cancelRequest('连接已断开，请重试')
+    if (state === 'reconnecting' && waiting !== undefined && !roomCode) {
+      setStatus('正在重试恢复原座位与手牌…')
+    }
     if (state !== 'connected' && roomCode) {
       $btnStart.disabled = true
       setStatus(state === 'reconnecting' ? '正在恢复房间与座位…' : '连接已断开，请返回后重试')

@@ -15,9 +15,9 @@ sys.path.insert(0,str(ROOT/'scripts'))
 from guardian_mesh import Form, finish, paint, COLORS, blend, tint, anchor, occlude, clamp, spline, prepare_workspace
 
 bpy.ops.wm.read_factory_settings(use_empty=True)
-finish('Glaze', .012, .421, .204)
+finish('Glaze', .012, .45, .17)
 finish('Gilt', .805, .327, .031)
-finish('Glass', .015, .201, .204)
+finish('Glass', .015, .248, .143)
 finish('Silk', .02, .695, .02)
 
 gold = paint('d69a42','Gilt')
@@ -107,9 +107,9 @@ def feather(s, c, p, tip, w, outward, trim=False, shade=light):
 # Orbital centres and clear apertures in the unscaled head, in the frontal plane.
 # The outer corner rises most on the cat. The hare looks further to either side.
 ORBITS = {
-    HARE: (.355,.064,.102,.088,.067,.163,.062),
-    OWL:  (.311,.041,.154,.145,.049,.046,.073),
-    CAT:  (.292,.048,.124,.088,.125,.255,.063),
+    HARE: (.355,.064,.090,.076,.103,.198,.047),
+    OWL:  (.311,.041,.140,.131,.054,.076,.054),
+    CAT:  (.292,.048,.114,.074,.152,.294,.045),
 }
 
 
@@ -665,25 +665,46 @@ def owl_wing(root,d,side):
     for target,p in zip(spread.data,shape(True).v): target.co = p
 
 
-def cat_paw(s,d):
-    # Porcelain knuckles curl around the fan. The underside becomes visible
-    # when the right wrist turns up. Pad centres sit just above the fired clay.
-    s.oval(ivory,(d*.027,-.011,-.094),(.139,.116,.146),(.19,-d*.249,0),n=18)
-    s.oval(pearl,(d*.016,-.009,-.023),(.13,.099,.118),n=16)
-    for j in (-1,0,1):
-        x = d*(j*.092-.004)
-        z = .086-.026*abs(j)
-        s.oval(pearl,(x,.003,z),(.059,.081,.071),(-.14,j*d*.26,0),n=16)
-        s.oval(pink,(x,-.077,z+.007),(.034,.018,.041),(-.18,j*d*.21,0),n=12)
-    # The palm is one porcelain pad below the curled toes, with a rounded inset.
-    s.oval(pearl,(0,-.087,-.059),(.131,.061,.105),n=18)
-    def bean(v,a,r):
-        v.x *= 1-.241*cos(a)-.082*cos(2*a)
-        v.y = .07*r*(cos(a)-.152*cos(3*a)+.178*max(0.,-cos(a))**15)
-        v.z -= r*r*.007*sin(a)**2
-        return v
-    s.disc(pink,(0,-.139,-.057),(.091,.067),(pi/2,0,0),
-           [(.002,.038),(.43,.035),(.78,.031),(.94,.024),(1.,.013),(.99,.004),(.73,-.047)],34,shape=bean)
+def paw(s, k, origin=(0,0,0), foot=False):
+    # Sculpt the heel, palm and curled toes as one surface. Shallow grooves
+    # shape the toes instead of attaching three round beads to the tip.
+    if foot:
+        profile = [(-.238,.002,.002,.139),(-.197,.106,.077,.124),
+                   (-.089,.167,.104,.124),(.052,.185,.112,.118),
+                   (.133,.179,.101,.112),(.225,.161,.071,.092),
+                   (.275,.128,.043,.083),(.303,.003,.002,.074)]
+    else:
+        profile = [(-.244,.002,.002,-.012),(-.211,.092,.082,-.018),
+                   (-.118,.132,.106,-.018),(-.029,.144,.105,-.023),
+                   (.033,.137,.091,-.024),(.096,.124,.065,-.020),
+                   (.123,.097,.05,-.008),(.142,.002,.002,.012)]
+    n = 22 if Form.table else 32
+    centre = V(origin)
+    rings = []
+    hand = not foot
+    spread = .083 if hand else .116
+    for z, width, height, y in spline(profile, 1 if Form.table else 2):
+        ring = []
+        for j in range(n):
+            a = tau*j/n
+            x = width*sin(a)
+            crest = cos(a)
+            groove = exp(-((abs(x)-spread*.46)/(.104*spread))**2)
+            toes = clamp((z-(.032 if hand else .131))/(.087 if hand else .13))
+            dip = (.011 if hand else .015)*toes*groove*max(0,crest)
+            tip = z - (.008 if hand else .016)*toes*(abs(x)/max(width,.001))**2
+            ring.append(centre+V((x,y + height*crest - dip,tip)))
+        rings.append(ring)
+    def glaze(p, pigment, t, _):
+        x,y,z = p - centre
+        highlight = clamp((t-.39)*2.2)
+        pigment = blend(pigment,color(light if k==OWL else pearl),.27*highlight)
+        # Pads are painted into the underside of the cat's curled forepaw.
+        if k==CAT and not foot and y<-.053:
+            pad = exp(-((x/.094)**2 + ((z+.077)/.073)**2)*1.84)
+            pigment = blend(pigment,color(pink),.81*pad*clamp((-y-.053)*28))
+        return tint(pigment,.94 + .06*clamp(.67+6*y))
+    s.skin(gold if k==OWL else ivory,rings,shader=glaze,reverse=True)
 
 
 def breast(s, k, torso):
@@ -766,12 +787,9 @@ def body(root,k):
     else:
         cape(s,k)
     for d in (-1,1):
-        # Grounded haunches, toe joints and enamel pads.
+        # Hind legs still overlap the torso, with a continuous sculpted foot.
         s.oval(base,(d*.394,.252,-.006),(.234,.244,.273),n=14 if Form.table else 16)
-        s.oval(ivory,(d*.394,.141,.337),(.201,.132,.275),n=16)
-        for j in (-1,0,1):
-            x = d*(.396+.113*j)
-            s.oval(gold if k==OWL else pearl,(x,.105,.512-.013*abs(j)),(.073,.078,.11),n=10 if Form.table else 16)
+        paw(s,k,(d*.394,0,.31),foot=True)
         # A shallow setting in a sloped shoulder keeps the pivot inside the sleeve.
         s.oval(base,(d*.503,.739,.145),(.181,.182,.215),(.18,-.08*d,.31*d),n=16)
         s.oval(gold,(d*.644,.725,.155),(.058,.104,.116),n=11 if Form.table else 14)
@@ -812,18 +830,7 @@ def body(root,k):
     fan = anchor('Fan'+str(k),root,(0,.562,.877))
     for d,name in [(-1,'Left'),(1,'Right')]:
         s = Form()
-        if k==CAT:
-            cat_paw(s,d)
-            s.emit(name+str(k),fan,(d*.416,-.065,.01))
-            continue
-        s.oval(base,(d*.042,-.015,-.112),(.138,.143,.178),(.29,-d*.33,0),n=16)
-        s.oval(gold if k==OWL else ivory,(d*.031,-.018,-.023),(.117,.109,.115),n=12)
-        hue = gold if k==OWL else pearl
-        for i in range(3):
-            x = d*(i-1)*.079
-            s.line(hue,[(x,-.079,-.045),(x,-.066,.052),(x-.014*d,.009,.087),
-                        (x-.024*d,.056-.026*abs(i-1),.063),(x-.016*d,.061-.027*abs(i-1),.027)],
-                   [.042,.059,.053,.036,.002],steps=2,n=9)
+        paw(s,k)
         s.emit(name+str(k),fan,(d*.416,-.065,.01))
     tail(root,k)
 
@@ -832,7 +839,8 @@ def build(k):
     root = anchor('Player'+str(k),None,((k-2)*3.21,0,0))
     body(root,k)
     head = anchor('Head'+str(k),root,(0,1.527,.082 if k!=OWL else .067))
-    head.scale = ([.897,.915,.892][k-1],)*3
+    # Keep the neck inside the collar and the ears identifiable at table distance.
+    head.scale = [(.833,.862,.851),(.886,.888,.883),(.827,.859,.845)][k-1]
     s = Form()
     face(s,head,k)
     ears(head,s,k)

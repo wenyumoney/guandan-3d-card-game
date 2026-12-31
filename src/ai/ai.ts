@@ -8,8 +8,9 @@ import { beats, isBomb, type Combo } from '../core/combos'
 import { generateMoves, generateBeating, type Move } from '../core/moves'
 import { planHand, structureCardIds } from './plan'
 import { partnerOf, type Seat } from '../core/deal'
-import { decideHard, remainingCards } from './sim'
-import { counterBomb, economicalMoves, opponentClose } from './tactics'
+import { decideHard } from './sim'
+import { remainingCards } from './memory'
+import { counterBomb, economicalMoves, finishAfterPartner, opponentClose } from './tactics'
 
 export type Difficulty = 'easy' | 'normal' | 'hard'
 
@@ -76,6 +77,8 @@ function decideLead(ctx: AIContext, diff: Difficulty): Move | null {
 /** 简单和普通直接选牌，困难用同一套队友配合策略作为模拟基准。 */
 export function decideHeuristic(ctx: AIContext, diff: Difficulty): Move | null {
   if (ctx.table === null) return decideLead(ctx, diff)
+  const finish = finishAfterPartner(ctx)
+  if (finish) return finish
 
   const beating = economicalMoves(ctx, generateBeating(ctx.hand, ctx.level, ctx.table))
   if (beating.length === 0) return null
@@ -83,7 +86,7 @@ export function decideHeuristic(ctx: AIContext, diff: Difficulty): Move | null {
   if (!nonBombs.length) return counterBomb(ctx, beating, diff)
   if (diff === 'easy') return weakest(nonBombs)
 
-  if (ctx.leader === partnerOf(ctx.seat)) {
+  if (ctx.leader === partnerOf(ctx.seat) && ctx.hand.length === 1) {
     // 普通档让队友。只有下家即将接走最后一张，才需要在他之前拦截。
     if (diff === 'normal' && ctx.handCounts[(ctx.seat + 1) % 4] !== 1) return null
     const table = ctx.table

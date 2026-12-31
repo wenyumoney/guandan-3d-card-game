@@ -73,17 +73,17 @@ export function finishGuardians(model: THREE.Group) {
     seen.add(mat)
     if (mat.name === 'Glass') {
       // 眼睛与宝石共用玻璃材质。保留随头部转动的窗光，减弱第二层白色反射。
-      mat.roughness = .191
-      mat.clearcoat = .23
-      mat.clearcoatRoughness = .237
+      mat.roughness = .252
+      mat.clearcoat = .153
+      mat.clearcoatRoughness = .318
       return
     }
     if (!Object.prototype.hasOwnProperty.call(detail, mat.name)) return
     const surface = mat.name as keyof typeof detail
     if (surface === 'Glaze') {
-      mat.clearcoat = .257
-      mat.clearcoatRoughness = .263
-      mat.roughness = .407
+      mat.clearcoat = .19
+      mat.clearcoatRoughness = .325
+      mat.roughness = .449
     }
     mat.customProgramCacheKey = () => 'tea-' + surface
     mat.onBeforeCompile = shader => {

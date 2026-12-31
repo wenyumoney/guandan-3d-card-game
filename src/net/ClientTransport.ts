@@ -36,6 +36,11 @@ export class ClientTransport {
   setPlayerName(name: string): void { this._playerName = name }
   get connected(): boolean { return this.ws?.readyState === WebSocket.OPEN && !this.restoring }
 
+  private get restoreRoomCode(): string | undefined {
+    // 全新页面还没有服务器确认的房号，已提交的带凭证回座也可以安全重试。
+    return this._roomCode ?? (this.token ? this.pendingRoom : undefined)
+  }
+
   connect(): Promise<void> {
     if (this.opening) return this.opening
     if (this.ws?.readyState === WebSocket.OPEN) return Promise.resolve()
@@ -58,11 +63,9 @@ export class ClientTransport {
         clearTimeout(timeout)
         if (socket !== this.ws) return
         this.startPing()
-        if (this._roomCode) {
-          this.restoring = true
-          // WebSocket 握手和心跳成功仍可能收不到回座结果。等待快照单独计时。
-          this.restoreTimer = setTimeout(() => this.retrySeat(socket), 10_000)
-          this.send({ type: 'join_room', roomCode: this._roomCode, playerName: this._playerName })
+        const roomCode = this.restoreRoomCode
+        if (roomCode) {
+          this.send({ type: 'join_room', roomCode, playerName: this._playerName, resumeToken: this.token })
         } else {
           this.reconnectDelay = 1000
           this.emitConnectionState('connected')
@@ -88,7 +91,7 @@ export class ClientTransport {
           this._roomCode = null
           this.disconnect()
           this.receive({ type: 'error', message: '已在其他页面恢复此座位' })
-        } else if (!this.intentionalClose && this._roomCode) {
+        } else if (!this.intentionalClose && this.restoreRoomCode) {
           this.emitConnectionState('reconnecting')
           this.scheduleReconnect()
         } else {
@@ -177,7 +180,7 @@ export class ClientTransport {
     if (this.intentionalClose || this.visibilityUnsub) return
     const restore = (): void => {
       if (document.visibilityState !== 'visible') { this.rememberSeat(); this.cancelProbe(); return }
-      if (!this._roomCode || this.intentionalClose) return
+      if (!this.restoreRoomCode || this.intentionalClose) return
       const socket = this.ws
       if (socket?.readyState !== WebSocket.OPEN) {
         if (!this.opening) void this.connect().catch(() => this.scheduleReconnect())
@@ -204,11 +207,18 @@ export class ClientTransport {
   }
 
   send(msg: ClientMessage): void {
-    if (this.ws?.readyState !== WebSocket.OPEN) return
+    const socket = this.ws
+    if (socket?.readyState !== WebSocket.OPEN) return
     if (msg.type === 'join_room') {
       this.pendingRoom = msg.roomCode
       if (this._roomCode !== msg.roomCode) this.token = msg.resumeToken ?? readSeatToken(msg.roomCode)
       msg = { ...msg, resumable: true, resumeToken: this.token }
+      if (this.restoreRoomCode) {
+        this.restoring = true
+        this.cancelRestore()
+        // 握手和心跳可能成功，但回座快照一直没收到。
+        this.restoreTimer = setTimeout(() => this.retrySeat(socket), 10_000)
+      }
     } else if (msg.type === 'create_room') {
       this.creating = true
       msg = { ...msg, resumable: true }
@@ -221,7 +231,7 @@ export class ClientTransport {
       this._roomCode = null
       this.token = undefined
     }
-    this.ws.send(JSON.stringify(msg))
+    socket.send(JSON.stringify(msg))
   }
 
   onMessage(handler: MessageHandler): () => void {
@@ -249,7 +259,7 @@ export class ClientTransport {
     this.pingTimer = setInterval(() => {
       if (this.foregroundProbe !== null) return
       if (Date.now() - this.lastMessage > 45000) {
-        if (this.ws && this._roomCode) this.retrySeat(this.ws)
+        if (this.ws && this.restoreRoomCode) this.retrySeat(this.ws)
         else this.ws?.close()
       } else this.send({ type: 'ping' })
     }, 20000)
@@ -261,13 +271,13 @@ export class ClientTransport {
   }
 
   private retrySeat(socket: WebSocket): void {
-    if (this.ws !== socket || !this._roomCode || this.intentionalClose) return
+    if (this.ws !== socket || !this.restoreRoomCode || this.intentionalClose) return
     // 隔离原连接及迟到快照，只重发带凭证的回座请求，不重发玩家动作。
     this.ws = null
     this.stopPing()
     socket.close()
     if (this.restoring) this.reconnectDelay = Math.min(this.reconnectDelay * 2, 15000)
-    else this.emitConnectionState('reconnecting')
+    this.emitConnectionState('reconnecting')
     this.scheduleReconnect()
   }
 
@@ -279,7 +289,7 @@ export class ClientTransport {
   }
 
   private scheduleReconnect(): void {
-    if (this.reconnectTimer || this.intentionalClose || !this._roomCode) return
+    if (this.reconnectTimer || this.intentionalClose || !this.restoreRoomCode) return
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null
       void this.connect().catch(() => {

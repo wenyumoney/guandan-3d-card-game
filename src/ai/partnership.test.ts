@@ -1,9 +1,10 @@
 import { describe, expect, it } from 'vitest'
 import { decideAction, decideHeuristic, type AIContext } from './ai'
 import { decideHard, pruneCandidates } from './sim'
-import { singlePower, type Card, type NormalRank } from '../core/cards'
+import { makeDeck, singlePower, type Card, type NormalRank } from '../core/cards'
 import type { Combo } from '../core/combos'
 import { mulberry32 } from '../core/rng'
+import { createRound, pass, play } from '../core/round'
 
 // 都从座 2（玩家的对家）看牌，输入只包含自己手牌、各家张数和公开信息。
 function board(names: string, table: Combo | null, over: Partial<AIContext> = {}): AIContext {
@@ -75,6 +76,36 @@ describe('确实有风险或能收尾时保留抢牌权能力', () => {
     expect(decideAction(bomb, 'normal')?.combo.type).toBe('bomb')
     expect(pruneCandidates(bomb).some(m => m?.combo.type === 'bomb')).toBe(true)
   })
+  it.each([
+    { lead: 'D5 S5', mine: 'S6 H6', rival: 'D8 C8', table: pair(5), reply: pair(6), rivalPlay: pair(8) },
+    { lead: 'S7', mine: 'C9 D9 H9 S9', rival: 'C10 D10 H10 S10', table: single(7),
+      reply: { type: 'bomb', rank: 9, length: 4 }, rivalPlay: { type: 'bomb', rank: 10, length: 4 } },
+  ] satisfies Array<{ lead: string, mine: string, rival: string, table: Combo, reply: Combo, rivalPlay: Combo }>)(
+    '队友已经头游，能用 $mine 立即锁定双上时不等接风',
+    ({ lead, mine, rival, table, reply, rivalPlay }) => {
+      const hands = [lead, 'H3 S4', mine, rival].map(names => board(names, null).hand)
+      const round = createRound(hands, '2', 0)
+      expect(play(round, 0, hands[0], table).ok).toBe(true)
+      expect(pass(round, 1).ok).toBe(true)
+      const ctx = board(mine, table, { leader: 0, handCounts: round.hands.map(h => h.length),
+        finished: [...round.finished], passes: round.passes })
+
+      const delayed = structuredClone(round)
+      expect(pass(delayed, 2).ok).toBe(true)
+      expect(play(delayed, 3, hands[3], rivalPlay).ok).toBe(true)
+      expect(delayed.finished).toEqual([0, 3])
+
+      for (const diff of ['easy', 'normal', 'hard'] as const) {
+        const move = decideAction(ctx, diff)
+        expect(move?.combo).toEqual(reply)
+        const result = structuredClone(round)
+        expect(play(result, 2, move!.cards, move!.combo).ok).toBe(true)
+        expect(result.over).toBe(true)
+        expect(result.finished.slice(0, 2)).toEqual([0, 2])
+      }
+    },
+  )
+
   it('自己能跟完最后一对王时直接走，不为留牌而过牌', () => {
     for (const diff of ['normal', 'hard'] as const) {
       expect(decideAction(board('bj bj', pair(6)), diff)?.combo).toEqual(pair(18))
@@ -115,6 +146,27 @@ describe('让队友接牌和判断前后顺序', () => {
   it('上家已经过牌，即便上家只剩两张，也不能借此抢队友的牌权', () => {
     const ctx = board('S3 H4 S9 H10 S2 bj', single(7), { handCounts: [1, 2, 6, 13], leader: 0, passes: 1 })
     for (const diff of ['easy', 'normal', 'hard'] as const) expect(decideAction(ctx, diff)).toBeNull()
+  })
+
+  it.each([
+    { table: single(13), opponentLast: 'D10', cover: null },
+    { table: single(14), opponentLast: 'sj', cover: single(17) },
+  ])('根据公开牌判断报单风险，并用刚好够防的牌 $cover', ({ table, opponentLast, cover }) => {
+    const deck = makeDeck()
+    const take = (names: string) => board(names, null).hand.map(({ suit, rank }) => {
+      const index = deck.findIndex(card => card.suit === suit && card.rank === rank)
+      expect(index).toBeGreaterThanOrEqual(0)
+      return deck.splice(index, 1)[0]
+    })
+    const hands = ['C7 C8', 'D3 D4', 'S3 H4 S9 H10 sj bj', opponentLast].map(take)
+    const ctx = board('S3 H4 S9 H10 sj bj', table, { hand: hands[2], leader: 0, passes: 1,
+      handCounts: hands.map(hand => hand.length), seen: deck })
+
+    for (const diff of ['easy', 'normal', 'hard'] as const) {
+      expect(decideHeuristic(ctx, diff)?.combo ?? null).toEqual(cover)
+    }
+    const candidateCombos = pruneCandidates(ctx).map(m => m?.combo ?? null)
+    expect(candidateCombos).toEqual(cover ? [cover, null] : [null])
   })
 
   it('下家只剩一张且可能抢走小单，能用大王封住，避免给他垫小单', () => {

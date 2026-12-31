@@ -12,6 +12,7 @@ export interface Prefs {
   fxVolume?: number // 相对主音量，0 时关闭牌局与角色的拟音
   rainVolume?: number // 窗外雨景与自然声，0 表示晴夜
   musicTrack?: MusicTrack
+  wechatMusicBackup?: boolean // 只记录玩家主动选择的播放方式
   musicVolume?: number // 相对主音量，旧存档没有此字段，0 表示只保留音效
   speed: number // 动画/节奏速度倍率（0.7 慢 / 1 正常 / 1.5 快）
 }
@@ -62,12 +63,13 @@ function save(key: string, value: unknown): void {
 /** 存储值可能来自旧版本或部分损坏。逐项接受有效设置，保留其余项的原值。 */
 function mergePrefs(base: Prefs, values: Partial<Prefs>): Prefs {
   const next = { ...base }
-  const { difficulty, quality, muted, musicTrack, speed } = values
+  const { difficulty, quality, muted, musicTrack, speed, wechatMusicBackup } = values
   if (difficulty === 'easy' || difficulty === 'normal' || difficulty === 'hard') next.difficulty = difficulty
   if (quality === 'low' || quality === 'medium' || quality === 'high') next.quality = quality
   // 速度为零会导致发牌补间永远无法完成。
   if (speed === 0.7 || speed === 1 || speed === 1.5) next.speed = speed
   if (typeof muted === 'boolean') next.muted = muted
+  if (typeof wechatMusicBackup === 'boolean') next.wechatMusicBackup = wechatMusicBackup
   if (typeof musicTrack === 'string' && Object.prototype.hasOwnProperty.call(tracks, musicTrack)) next.musicTrack = musicTrack
   for (const key of ['volume', 'musicVolume', 'fxVolume', 'rainVolume'] as const) {
     const level = values[key]

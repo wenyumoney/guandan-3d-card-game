@@ -1,3 +1,4 @@
+import { loadPrefs, savePrefs } from '../app/prefs'
 import { defaultTrack, tracks, type MusicTrack } from './tracks'
 
 export type MusicState = 'off' | 'starting' | 'playing' | 'backup' | 'retry'
@@ -9,7 +10,8 @@ export class WechatMusic {
   private volume = 0
   private player?: HTMLAudioElement
   private probe?: ReturnType<typeof setTimeout>
-  private alternate = false
+  private alternate = loadPrefs().wechatMusicBackup === true
+  private waitingForContext = false
   private request?: AbortController
   private buffer?: AudioBuffer
   private voice?: { source: AudioBufferSourceNode; gain: GainNode; start: number }
@@ -45,25 +47,38 @@ export class WechatMusic {
     } else if (this.state !== 'retry') this.play()
   }
 
+  contextChanged() {
+    // 系统混音器恢复时，只接续等待中的播放。网络或解码故障仍由玩家重试。
+    if (this.volume && this.alternate && (this.waitingForContext || this.voice || this.request)) this.play()
+  }
+
   // 仅由一次实际操作发起重试，避免网络故障时后台反复请求。
   retry(manual = false) {
     if (!this.volume) return
+    const ctx = this.context()
     if (manual) {
       const wasPlaying = this.state !== 'off'
       this.stop()
       this.discard()
       this.buffer = undefined
       this.status('off')
-      this.alternate = wasPlaying && !this.alternate && this.context()?.state === 'running'
+      this.alternate = wasPlaying && !this.alternate && !!ctx && ctx.state !== 'closed'
+      savePrefs({ wechatMusicBackup: this.alternate })
     } else {
-      if (this.state === 'retry' && (this.player?.error || this.alternate)) return
-      if (this.voice && this.voice.source.context === this.context() && this.context()?.state === 'running') return
+      // 存档可能来自有 Web Audio 的设备。混音器不可用时仍允许原生播放。
+      if (this.alternate && !ctx) {
+        this.alternate = false
+        this.waitingForContext = false
+      }
+      if (this.state === 'retry' && !this.waitingForContext && (this.player?.error || this.alternate)) return
+      if (this.voice && this.voice.source.context === ctx && ctx.state === 'running') return
     }
     this.play()
   }
 
   private stop() {
     this.attempt++
+    this.waitingForContext = false
     clearTimeout(this.probe)
     if (this.player) {
       this.offset = this.player.currentTime || this.offset
@@ -92,8 +107,8 @@ export class WechatMusic {
 
   private fallback() {
     this.stop()
-    const canDecode = this.context()?.state === 'running'
-    if (!canDecode || this.alternate) {
+    const ctx = this.context()
+    if (!ctx || ctx.state === 'closed' || this.alternate) {
       this.status('retry')
       return
     }
@@ -105,13 +120,15 @@ export class WechatMusic {
   private play() {
     if (this.alternate) {
       const ctx = this.context()
-      if (ctx?.state !== 'running' || (this.voice && this.voice.source.context !== ctx)) {
-        this.stop()
-        this.alternate = false
-      } else {
-        void this.playBuffer(ctx)
+      if (ctx?.state !== 'running') {
+        this.waitingForContext = true
+        this.status('retry')
         return
       }
+      if (this.voice && this.voice.source.context !== ctx) this.stop()
+      this.waitingForContext = false
+      void this.playBuffer(ctx)
+      return
     }
     try {
       if (!this.player) {
@@ -165,6 +182,7 @@ export class WechatMusic {
   private async playBuffer(ctx: AudioContext) {
     if (this.voice) {
       this.voice.gain.gain.setTargetAtTime(this.volume, ctx.currentTime, .025)
+      this.status('backup')
       return
     }
     if (this.request) return
@@ -194,7 +212,11 @@ export class WechatMusic {
         if (request.signal.aborted || !buffer.duration) throw Error('配乐解码失败')
         this.buffer = buffer
       }
-      if (ctx.state !== 'running' || ctx !== this.context()) throw Error('声音已中断')
+      if (ctx.state !== 'running' || ctx !== this.context()) {
+        this.waitingForContext = true
+        this.status('retry')
+        return
+      }
       const source = ctx.createBufferSource()
       const gain = ctx.createGain()
       source.buffer = this.buffer

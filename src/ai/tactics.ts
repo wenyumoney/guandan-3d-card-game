@@ -1,8 +1,9 @@
 import { isWild, singlePower, type Card } from '../core/cards'
-import { beats, getCombos, isBomb } from '../core/combos'
+import { beats, beatingCombos, getCombos, isBomb } from '../core/combos'
 import { partnerOf } from '../core/deal'
 import type { Move } from '../core/moves'
 import type { AIContext, Difficulty } from './ai'
+import { remainingCards } from './memory'
 
 export function opponentClose(ctx: AIContext, n: number): boolean {
   return [1, 3].some(offset => {
@@ -17,15 +18,23 @@ function nextLeadCount(ctx: AIContext): number {
   return ctx.handCounts[ctx.leader] || ctx.handCounts[partnerOf(ctx.leader)]
 }
 
+/** 搭档先走后，整手能跟出就立即锁定剩余的最佳名次。 */
+export function finishAfterPartner(ctx: AIContext): Move | null {
+  if (!ctx.table || ctx.handCounts[partnerOf(ctx.seat)] !== 0) return null
+  const finishes = beatingCombos(ctx.hand, ctx.table, ctx.level)
+  if (!finishes.length) return null
+  // 结算前最后一手仍优先用较弱的合法声明。
+  const combo = finishes.reduce((weakest, c) => beats(weakest, c) ? c : weakest)
+  return { cards: ctx.hand.slice(), combo }
+}
+
 /** 能正常跟时不炸。确需拦截时，按规则比较位阶，四炸先于五炸和同花顺。 */
 export function counterBomb(ctx: AIContext, options: Move[], diff: Difficulty): Move | null {
   const { table } = ctx
   if (!table || ctx.leader === partnerOf(ctx.seat) ||
       !options.length || options.some(m => !isBomb(m.combo))) return null
   const partner = ctx.handCounts[partnerOf(ctx.seat)]
-  // 队友已走，反击后立刻结束本副，此时保留最后一手炸弹没有收益。
   const out = options.find(m => m.cards.length === ctx.hand.length)
-  if (partner === 0 && out) return out
   if (diff === 'easy') return null
   const count = nextLeadCount(ctx)
   if (count === 1 || (diff === 'hard' && ((isBomb(table) && count <= 6) || (table.rank >= 14 && count <= 3)))) {
@@ -57,6 +66,7 @@ function withoutBombs(ctx: AIContext, moves: Move[]): Move[] {
     .filter(m => !m.cards.some(c => locked.has(c.id)))
 }
 
+const lowest = (ms: Move[]) => ms.reduce((a, b) => a.combo.rank <= b.combo.rank ? a : b)
 const highest = (ms: Move[]) => ms.reduce((a, b) => a.combo.rank >= b.combo.rank ? a : b)
 
 /** 只用剩余张数估计队友要的牌。送小牌前先检查坐在我与队友之间的对手。 */
@@ -66,7 +76,7 @@ function partnerLead(ctx: AIContext, intact: Move[], partner: number, next: numb
     for (const size of partner === 2 ? [2, 1] : [1]) {
       if (next === size) continue
       const feed = small.filter(m => m.cards.length === size)
-      if (feed.length) return [feed.reduce((a, b) => a.combo.rank <= b.combo.rank ? a : b)]
+      if (feed.length) return [lowest(feed)]
     }
   }
   if (next === 1 && intact.length) {
@@ -83,11 +93,14 @@ export function economicalMoves(ctx: AIContext, moves: Move[]): Move[] {
   const partner = handCounts[partnerOf(seat)]
   const next = handCounts[(seat + 1) % 4]
   const allyLeads = table && leader === partnerOf(seat)
-  const danger = table?.type === 'single' && next === 1
+  // 尚未行动的下家报单时，只根据未见牌判断他能否接走这一手。
+  const highestUnseen = table?.type === 'single' && next === 1
+    ? remainingCards(ctx).reduce((rank, card) => Math.max(rank, singlePower(card, level)), 0)
+    : 0
+  const danger = table !== null && highestUnseen > table.rank
   if (allyLeads) {
-    // 已经过牌的上家即使只剩一张也不构成直接威胁。只防尚未行动的下家报单。
     if (hand.length === 1) return moves
-    if (!danger || table.rank >= 14) return []
+    if (!danger) return []
   }
   const finish = moves.filter(m => m.cards.length === hand.length && (!table || partner === 0 || !isBomb(m.combo)))
   if (finish.length) return [finish.reduce((a, b) => beats(b.combo, a.combo) ? b : a)]
@@ -99,6 +112,9 @@ export function economicalMoves(ctx: AIContext, moves: Move[]): Move[] {
     if (lead) return lead
   } else {
     if (danger && intact.length) {
+      // 同点不能跟。能封住全部未见单牌时，只用足够封住的最小一张。
+      const sufficient = intact.filter(m => m.combo.rank >= highestUnseen)
+      if (sufficient.length) return [lowest(sufficient)]
       const stop = highest(intact)
       return allyLeads && stop.combo.rank < 13 ? [] : [stop]
     }
