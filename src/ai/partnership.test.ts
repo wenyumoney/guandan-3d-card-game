@@ -106,6 +106,16 @@ describe('确实有风险或能收尾时保留抢牌权能力', () => {
     },
   )
 
+  it('只有四张 6、对手领对 7 时用整手炸弹拿头游', () => {
+    const ctx = board('S6 H6 C6 D6', pair(7), { seat: 0, leader: 3, handCounts: [4, 12, 13, 15] })
+    for (const diff of ['easy', 'normal', 'hard'] as const) {
+      const move = decideAction(ctx, diff)
+      expect(move).toEqual({ cards: ctx.hand, combo: { type: 'bomb', rank: 6, length: 4 } })
+      // 队友仍有牌且正占牌权时，不用炸弹抢他的这手。
+      expect(decideAction({ ...ctx, leader: 2 }, diff)).toBeNull()
+    }
+  })
+
   it('自己能跟完最后一对王时直接走，不为留牌而过牌', () => {
     for (const diff of ['normal', 'hard'] as const) {
       expect(decideAction(board('bj bj', pair(6)), diff)?.combo).toEqual(pair(18))
@@ -195,6 +205,15 @@ describe('炸弹的使用代价', () => {
       const ctx = board('S3 S4 S5 S6 S7 C9 D9 H9 S9 HJ', single(18), { handCounts: [16, 1, 10, 13] })
       expect(decideAction(ctx, diff)?.combo).toEqual({ type: 'bomb', rank: 9, length: 4 })
     }
+  })
+
+  it('同点还有两张闲牌时正常跟对子，保留完整同花顺', () => {
+    const ctx = board('S3 S4 S5 S6 S7 H6 D6', pair(5))
+    const expected = { cards: ctx.hand.slice(-2), combo: pair(6) }
+    expect(decideAction(ctx, 'normal')).toEqual(expected)
+    expect(pruneCandidates(ctx)).toContainEqual(expected)
+    const close = { ...ctx, handCounts: [16, 1, 7, 11] }
+    expect(decideAction(close, 'normal')).toEqual(expected)
   })
 
   it('同点另有闲牌时保留同花顺和红桃级牌，不因生成器去重白白拆牌', () => {

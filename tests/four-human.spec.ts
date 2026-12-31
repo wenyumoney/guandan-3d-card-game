@@ -22,6 +22,7 @@ function observe(page: Page, seat: number, errors: string[]) {
   const syncs: Frame<'game_sync'>[] = []
   const drops: number[] = []
   const sent: PlayerAction[] = []
+  const submittedTurnIds: (string | undefined)[] = []
   const received: PlayerAction[] = []
   const { touch, name } = profiles[seat]
   page.on('pageerror', (err) => errors.push(`${name}: ${err.message}`))
@@ -32,7 +33,10 @@ function observe(page: Page, seat: number, errors: string[]) {
     if (new URL(ws.url()).port !== '8787') return
     ws.on('framesent', ({ payload }) => {
       const m: ClientMessage = JSON.parse(payload.toString())
-      if (m.type === 'player_action') sent.push(m.action)
+      if (m.type === 'player_action') {
+        sent.push(m.action)
+        submittedTurnIds.push(m.turnId)
+      }
     })
     ws.on('framereceived', ({ payload }) => {
       const m: ServerMessage = JSON.parse(payload.toString())
@@ -47,7 +51,7 @@ function observe(page: Page, seat: number, errors: string[]) {
     })
   })
   const press = (selector: string) => touch ? page.locator(selector).tap() : page.locator(selector).click()
-  return { seat, page, name, press, starts, turns, syncs, drops, sent, received }
+  return { seat, page, name, press, starts, turns, syncs, drops, sent, submittedTurnIds, received }
 }
 
 test('四人跨设备建房、出牌、断线续局，四端牌量、相对座位与轮次一致', async ({ browser, baseURL }) => {
@@ -109,8 +113,10 @@ test('四人跨设备建房、出牌、断线续局，四端牌量、相对座�
     let table: Frame<'turn_notify'>['table'] = null
     const checkTurn = async (current: number) => {
       await expect.poll(() => players.map((p) => p.turns.length)).toEqual(players.map(() => history.length + 1))
+      const turnId = host.turns.at(-1)!.turnId
+      expect(turnId).toEqual(expect.any(String))
       await Promise.all(players.map(async ({ seat, page, turns, received, sent }) => {
-        expect(turns.at(-1)).toEqual({ type: 'turn_notify', seat: current, table })
+        expect(turns.at(-1)).toEqual({ type: 'turn_notify', seat: current, table, turnId })
         expect(received).toEqual(history)
         expect(sent).toEqual(history.filter((a) => a.seat === seat))
         // WS 用绝对座位，每端只在显示时将自己映射到 0。
@@ -146,6 +152,7 @@ test('四人跨设备建房、出牌、断线续局，四端牌量、相对座�
     const act = async (seat: number, kind: 'play' | 'pass') => {
       const p = players[seat]
       const index = p.sent.length
+      const turnId = p.turns.at(-1)!.turnId
       if (kind === 'play') {
         // 首手偶有 AAA222 等低点数组合，循环到最小单张，给后续玩家留出跟牌机会。
         for (let i = 0; i < 10; i++) {
@@ -156,6 +163,7 @@ test('四人跨设备建房、出牌、断线续局，四端牌量、相对座�
       } else await p.press('#btn-pass')
       await expect.poll(() => p.sent.length).toBe(index + 1)
       const action = p.sent[index]
+      expect(p.submittedTurnIds[index]).toBe(turnId)
       expect(action).toMatchObject({ seat, kind })
       if (action.kind === 'play') {
         expect(action.combo).toMatchObject({ type: 'single', length: 1 })
@@ -179,9 +187,15 @@ test('四人跨设备建房、出牌、断线续局，四端牌量、相对座�
       }
     }
     for (let i = 0; i < 4; i++) await act((first + i) % 4, 'play')
+    await act(first, 'pass')
 
-    // 在第四位玩家刚打完时掉线，他的下家暂不出牌，避免软件渲染慢时触发托管。
+    // 在已有人过牌时让本墩最后出牌者掉线，当前选手暂停操作。
     const last = players[(first + 3) % 4]
+    const current = (first + 1) % 4
+    const log = last.page.locator('.tlog-entry')
+    await expect(log).toHaveCount(history.length)
+    const savedLog = await log.allTextContents()
+    expect(savedLog.at(-1)).toMatch(/过$/)
     // 手机切后台时，图形上下文和网络可能同时失效。先恢复房间，再恢复绘制。
     const restore = await interruptGraphics(last.page)
     await last.page.evaluate(() => (window as TestWindow).__TRANSPORT__.forceDrop())
@@ -189,18 +203,21 @@ test('四人跨设备建房、出牌、断线续局，四端牌量、相对座�
     const sync = last.syncs[0]
     expect(sync).toMatchObject({
       roomCode: code, localSeat: last.seat, playerId: roster[last.seat]!.playerId,
-      handCounts: [26, 26, 26, 26], currentTurn: first, table,
+      handCounts: [26, 26, 26, 26], currentTurn: current, table,
+      turnId: host.turns.at(-1)!.turnId,
     })
     expect(sync.hand.map((c) => c.id).sort()).toEqual([...hands[last.seat]].sort())
-    expect(sync.trickPlays).toEqual(history.map(({ kind: _, ...play }) => play))
+    expect(sync.trickPlays).toEqual(history.filter(a => a.kind === 'play').map(({ kind: _, ...play }) => play))
+    expect(sync.trickPasses).toEqual([{ seat: first, afterPlays: 4 }])
     for (const peer of players) if (peer !== last) expect(peer.drops).toEqual([last.seat])
     if (restore) {
       await expect(last.page.locator('.graphics-status')).toBeVisible()
       await restore()
     }
     await expect(last.page.locator('#hud-reconnect')).toBeHidden()
-    await checkTurn(first)
-    for (let i = 0; i < 3; i++) await act((first + i) % 4, 'pass')
+    await expect(log).toHaveText(savedLog)
+    await checkTurn(current)
+    for (let i = 1; i < 3; i++) await act((first + i) % 4, 'pass')
     await act(last.seat, 'play')
     expect(hands[last.seat].size).toBe(25)
     for (const {seat,page} of players) {

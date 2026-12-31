@@ -54,6 +54,23 @@ describe('联机补位的队友决策', () => {
     expect(coord.round.current).toBe(3)
   })
 
+  it('联机补位只剩四张 6 时能接上对手的对 7 并拿头游', () => {
+    const last = cards('C-6-0', 'D-6-0', 'S-6-0', 'H-6-0')
+    const pair = cards('C-7-0', 'D-7-0')
+    const rest = deck.filter(card => !last.includes(card) && !pair.includes(card))
+    const coord = new GameCoordinator([
+      last, rest.slice(0, 12), rest.slice(12, 25), [...pair, ...rest.slice(25, 40)],
+    ], '2', 9, initMatch(0), [null, 'human1', 'human2', 'human3'], 3)
+    expect(coord.applyAction({ kind: 'play', seat: 3, cardIds: pair.map(card => card.id),
+      combo: { type: 'pair', rank: 7, length: 2 } }).ok).toBe(true)
+    expect(coord.round.hands.map(hand => hand.length)).toEqual([4, 12, 13, 15])
+    const action = coord.aiDecide(0)!
+    expect(action).toMatchObject({ kind: 'play', seat: 0, cardIds: last.map(card => card.id),
+      combo: { type: 'bomb', rank: 6, length: 4 } })
+    expect(coord.applyAction(action).ok).toBe(true)
+    expect(coord.round.finished).toEqual([0])
+  })
+
   it('玩家已拿头游，对手随后出 A，队友用最后一手四炸直接锁定双上', () => {
     const coord = new GameCoordinator([
       cards('C-3-0'), cards('D-A-0', 'H-7-0', 'S-8-0', 'C-2-0', 'D-4-0', 'S-4-0', 'H-6-0', 'H-J-0'),

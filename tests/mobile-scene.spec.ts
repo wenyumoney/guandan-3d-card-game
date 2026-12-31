@@ -123,3 +123,43 @@ test('并行编译标志不返回且封面模型首次失败时，坐上牌桌�
   expect(probes).toBeLessThan(250)
   expect(errors).toEqual([])
 })
+
+test('微信首个茶宠下载挂起时继续联机发牌，超时后自动换成完整模型', async ({page}) => {
+  let attempts = 0
+  let finishFirst!: () => void
+  const gate = new Promise<void>(resolve => { finishFirst = resolve })
+  const errors: string[] = []
+  page.on('pageerror', err => errors.push(err.message))
+  await page.route('**/models/guardians.glb', async route => {
+    attempts++
+    if (attempts === 1) {
+      await gate
+      // 浏览器可能已经取消。即便迟到的请求还能交回，也不应替换第二次成功的角色。
+      await route.continue().catch(() => {})
+    } else await route.continue()
+  })
+  try {
+    await page.goto('/', {waitUntil:'domcontentloaded'})
+    await expect.poll(() => attempts).toBe(1)
+    await enter(page)
+    await page.waitForFunction(() => {
+      const d = window.__THREE_GAME_DIAGNOSTICS__!() as Scene
+      return d.avatars.visible && d.layout.hand.valid && !d.handDealing &&
+        d.layout.avatars.length === 3 && d.layout.avatars.every(box => box?.valid)
+    }, undefined, {timeout:4500})
+    const getState = () => page.evaluate(() => window.__THREE_GAME_DIAGNOSTICS__!() as Scene)
+    expect((await getState()).avatars.loaded).toBe(false)
+    const pixels = await painted(page)
+    expect(pixels[0]).toBeGreaterThan(.25)
+    expect(pixels[1]).toBeGreaterThan(.045)
+    expect(pixels[2]).toBeGreaterThan(.003)
+    expect(pixels[3]).toBeGreaterThan(.045)
+    await tableReady(page)
+    expect(attempts).toBe(2)
+    finishFirst()
+    expect((await getState()).avatars.loaded).toBe(true)
+    expect(errors).toEqual([])
+  } finally {
+    finishFirst()
+  }
+})

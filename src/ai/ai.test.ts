@@ -26,10 +26,10 @@ describe('队友配合：简单会盖队友，普通/困难让牌', () => {
 })
 
 describe('用炸时机：普通留炸，困难对手临近获胜时用炸', () => {
-  // 对手座1 领出单A(14)，仅四炸9能压；座1 只剩 2 张
+  // 对手座1 领出单A(14)，仅四炸9能压；炸完还剩一张3
   const base = () => ctx({
-    hand: [C('S', '9'), C('H', '9'), C('C', '9'), C('D', '9')],
-    table: single(14), leader: 1, handCounts: [27, 2, 27, 27],
+    hand: [C('S', '9'), C('H', '9'), C('C', '9'), C('D', '9'), C('C', '3')],
+    table: single(14), leader: 1, handCounts: [5, 2, 27, 27],
   })
   it('normal 留炸（过）', () => {
     expect(act(base(), 'normal')).toBeNull()
@@ -109,21 +109,21 @@ describe('跟牌不空炸：对手领大牌但牌多，无散张可压 → 应�
     })
     expect(act(c, 'hard')).toBeNull()
   })
-  it('对手领单A、AI仅持炸、对手8张 → 过', () => {
+  it('对手领单A、AI炸完仍有小牌、对手8张 → 过', () => {
     const c = ctx({
-      hand: [C('S', '9'), C('H', '9'), C('C', '9'), C('D', '9')],
+      hand: [C('S', '9'), C('H', '9'), C('C', '9'), C('D', '9'), C('C', '3')],
       table: single(14),
       leader: 1,
-      handCounts: [27, 8, 27, 27],
+      handCounts: [5, 8, 27, 27],
     })
     expect(act(c, 'hard')).toBeNull()
   })
-  it('对手领单A、AI仅持炸、对手3张 → 该炸（正当）', () => {
+  it('对手领单A、AI炸完仍有小牌、对手3张 → 该炸（正当）', () => {
     const c = ctx({
-      hand: [C('S', '9'), C('H', '9'), C('C', '9'), C('D', '9')],
+      hand: [C('S', '9'), C('H', '9'), C('C', '9'), C('D', '9'), C('C', '3')],
       table: single(14),
       leader: 1,
-      handCounts: [27, 3, 27, 27],
+      handCounts: [5, 3, 27, 27],
     })
     expect(act(c, 'hard')?.combo.type).toBe('bomb')
   })

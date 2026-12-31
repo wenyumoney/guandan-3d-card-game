@@ -55,6 +55,7 @@ export class OnlineSession {
   private handCounts: number[] = [27, 27, 27, 27]
   private table: Combo | null = null
   private current: Seat | null = null
+  private turnId?: string
   private pendingAction = false
   private returning?: OnlineReturn
   private readonly transfers = new TransferQueue()
@@ -202,6 +203,7 @@ export class OnlineSession {
     this.deps.hud.setReturnMode?.(msg.manualReturn)
     this.current = null
     this.pendingAction = false
+    this.turnId = msg.type === 'game_sync' ? msg.turnId : undefined
     this.localSeat = msg.localSeat
     this.level = msg.level
     this.levels = msg.matchLevels
@@ -239,7 +241,16 @@ export class OnlineSession {
       this.finished = [...msg.finished]
       this.current = msg.settling ? null : msg.currentTurn
       this.table = msg.table
-      if (this.table) for (const tp of msg.trickPlays) this.showSyncedPlay(tp)
+      if (this.table) {
+        const passes = msg.trickPasses ?? []
+        let nextPass = 0
+        for (const [index, play] of msg.trickPlays.entries()) {
+          this.showSyncedPlay(play)
+          while (passes[nextPass]?.afterPlays === index + 1) {
+            this.trickLog.push({ seat: this.viewSeat(passes[nextPass++].seat), text: '过', isLead: false })
+          }
+        }
+      }
       this.deps.hud.message('已恢复联机')
       // 结算窗口内掉线也能看名次。恢复快照不再触发落牌、庆祝动作和胜负短乐句。
       if (msg.settling && msg.settlement && msg.finished.length === 4) {
@@ -289,6 +300,8 @@ export class OnlineSession {
 
       case 'turn_notify': {
         if (!SEATS.includes(msg.seat)) break // 兼容旧服在结算后发送的 -1
+        if (msg.turnId !== undefined && msg.turnId === this.turnId) break
+        this.turnId = msg.turnId
         this.cancelPass()
         this.pendingAction = false
         this.current = msg.seat
@@ -445,7 +458,7 @@ export class OnlineSession {
     this.cancelPass()
     this.pendingAction = true
     this.deps.hud.setControls({ canPlay: false, canPass: false, canHint: false })
-    this.transport.send({ type: 'player_action', action })
+    this.transport.send({ type: 'player_action', action, turnId: this.turnId })
   }
 
   // ── 提示 ──

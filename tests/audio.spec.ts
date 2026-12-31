@@ -433,6 +433,77 @@ test('选中曲目载入失败不阻止音效与出牌，点另一首可播放',
   await page.waitForFunction(()=>(window as any).__THREE_GAME_DIAGNOSTICS__().state.counts[0]<27)
 })
 
+test('暂时无法从服务器读取原曲时，下次操作能恢复原曲的真实输出', async ({ page }) => {
+  await page.addInitScript(() => {
+    localStorage.setItem('guandan.prefs', JSON.stringify({ fxVolume: 0, rainVolume: 0 }))
+    const connect = AudioNode.prototype.connect
+    const meters: AnalyserNode[] = []
+    AudioNode.prototype.connect = new Proxy(connect, {
+      apply(fn, node: AudioNode, args) {
+        if (args[0] === node.context.destination) {
+          const meter = node.context.createAnalyser()
+          Reflect.apply(fn, node, [meter])
+          meters.push(meter)
+        }
+        return Reflect.apply(fn, node, args)
+      },
+    })
+    Object.assign(window, { musicPeak: () => Math.max(0, ...meters.map(meter => {
+      const samples = new Float32Array(meter.fftSize)
+      meter.getFloatTimeDomainData(samples)
+      return samples.reduce((peak, sample) => Math.max(peak, Math.abs(sample)), 0)
+    })) })
+  })
+  let unavailable = true
+  let failedRequests = 0
+  await page.route('**/audio/misty-bridge.mp3', route => {
+    if (unavailable) {
+      failedRequests++
+      return route.fulfill({ status: 503, body: '' })
+    }
+    return route.continue()
+  })
+  await page.goto('/')
+  await page.locator('.menu-start').click()
+  const player = page.locator('#table-bgm')
+  const musicPeak = () => page.evaluate(() => (window as unknown as { musicPeak(): number }).musicPeak())
+  await expect.poll(() => player.evaluate((el: HTMLAudioElement) => el.error?.code ?? 0)).toBeGreaterThan(0)
+  expect(await musicPeak()).toBe(0)
+  expect(failedRequests).toBe(1)
+  unavailable = false
+  await page.locator('#btn-settings').click()
+  await expect.poll(musicPeak).toBeGreaterThan(.001)
+  await expect(player).toHaveCount(1)
+  await expect(player).toHaveJSProperty('error', null)
+})
+
+test('曲目保持不可用时只自动补试一次，重新选择原曲可主动重试', async ({ page }) => {
+  let unavailable = true
+  let failedRequests = 0
+  await page.route('**/audio/misty-bridge.mp3', route => {
+    if (unavailable) {
+      failedRequests++
+      return route.fulfill({ status: 503, body: '' })
+    }
+    return route.continue()
+  })
+  await page.goto('/')
+  await page.locator('.menu-start').click()
+  const player = page.locator('#table-bgm')
+  const errorCode = () => player.evaluate((el: HTMLAudioElement) => el.error?.code ?? 0)
+  await expect.poll(errorCode).toBeGreaterThan(0)
+  await page.locator('#btn-settings').click()
+  await expect.poll(() => failedRequests).toBe(2)
+  await expect.poll(errorCode).toBeGreaterThan(0)
+  await page.locator('#btn-settings-close').click()
+  await page.locator('#btn-settings').click()
+  expect(failedRequests).toBe(2)
+  unavailable = false
+  await page.locator('[data-track=mist]').click()
+  await expect.poll(() => player.evaluate((el: HTMLAudioElement) => el.currentTime)).toBeGreaterThan(.15)
+  await expect(player).toHaveCount(1)
+})
+
 test('落牌鼓点先响，三只茶宠的回声独立定位，四王炸保留锣声', async ({page}) => {
   await page.goto('/')
   const groups = await page.evaluate(async () => {

@@ -114,7 +114,7 @@ export function attachGameServer(wss: WebSocketServer, store?: RoomStore): RoomM
           if (action.kind === 'play' && (!Array.isArray(action.cardIds) || !action.cardIds.length ||
               action.cardIds.length > 10 || action.cardIds.some(id => typeof id !== 'string') ||
               new Set(action.cardIds).size !== action.cardIds.length || !action.combo)) return fail('无效手牌')
-          const r = rooms.handleAction(roomCode, playerId, action)
+          const r = rooms.handleAction(roomCode, playerId, action, msg.turnId)
           if (!r.ok) return fail(r.error)
           for (const message of r.broadcast ?? []) broadcast(roomCode, message)
           if (r.turnNotify) broadcast(roomCode, r.turnNotify)

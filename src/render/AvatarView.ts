@@ -4,6 +4,8 @@ import type { Seat } from '../core/deal'
 import { playFootprint, SEAT_POS } from './Table'
 import { makePlinth } from './Joinery'
 import { finishGuardians } from './Finishes'
+import { fetchGuardian } from './GuardianDownload'
+import { makeStandbyGuardians } from './StandbyGuardians'
 import { cardBackTexture, guardianFootprint } from './textures'
 import { CARD_H, CARD_W, stock } from './CardMesh'
 
@@ -11,10 +13,11 @@ export type Guardian = 1 | 2 | 3
 
 export interface AvatarView {
   readonly ready: Promise<boolean>
+  onReady(cb: () => void): () => void
   setHighQuality(enabled: boolean): void
   cover(enabled: boolean): void
   pick(ray: THREE.Raycaster): Guardian | undefined
-  exhibit(seat: Guardian | null): void
+  exhibit(seat: Guardian | null): Promise<boolean>
   holdFan(visible: boolean): void
   rotate(delta: number, velocity?: number): void
   react(seat?: Seat): void
@@ -28,7 +31,7 @@ export interface AvatarView {
   setTurn(seat: number, counts: number[]): void
   isVisible(): boolean
   isLoaded(): boolean
-  detailState(): { detailedReady: boolean; usingDetail: boolean }
+  detailState(): { detailedReady: boolean; usingDetail: boolean; usingStandby: boolean }
   getGroup(): THREE.Group
   getInstances(): THREE.Object3D[]
   update(dt: number, speed?: number): void
@@ -330,27 +333,52 @@ export function createAvatarView(scene: THREE.Scene, prepare: (model: THREE.Grou
   let folded = false, fold = 0
   let t = 0
   let disposed = false
-  let releaseMaterials: (() => void) | undefined
   const reduced = matchMedia('(prefers-reduced-motion: reduce)')
-  const release = (tree: THREE.Object3D): void => {
+  const listeners = new Set<() => void>()
+  const release = (tree: THREE.Object3D, ownedTextures = false): void => {
+    const geometries = new Set<THREE.BufferGeometry>()
     const materials = new Set<THREE.Material>()
     tree.traverse(o => {
       if (!(o instanceof THREE.Mesh)) return
       if (o instanceof THREE.InstancedMesh) o.dispose()
-      if (o.geometry !== stock) o.geometry.dispose()
+      if (o.geometry !== stock) geometries.add(o.geometry)
       for (const m of [o.material].flat()) if (m !== backs && m !== shade) materials.add(m)
     })
-    for (const m of materials) m.dispose()
+    for (const geometry of geometries) geometry.dispose()
+    const textures = new Set<THREE.Texture>()
+    for (const m of materials) {
+      if (ownedTextures) for (const value of Object.values(m)) if (value instanceof THREE.Texture) textures.add(value)
+      m.dispose()
+    }
+    for (const texture of textures) texture.dispose()
   }
-  type SetOfRigs = { model: THREE.Group; rigs: ReturnType<typeof playerRig>[] }
+  type SetOfRigs = {model: THREE.Group; rigs: ReturnType<typeof playerRig>[]; releaseFinish?: () => void}
+  type ModelSlot = {
+    file: string
+    detailed?: boolean
+    attempted?: boolean
+    ready?: SetOfRigs
+    pending?: Promise<boolean>
+    controller?: AbortController
+    retryOnResume?: Promise<boolean>
+  }
   const loader = new GLTFLoader()
-  let standard: SetOfRigs | undefined
-  let fine: SetOfRigs | undefined
-  let loading = false
+  const standard: ModelSlot = {file:'guardians.glb'}
+  const fine: ModelSlot = {file:'guardians-detail.glb', detailed:true}
+  let standby: SetOfRigs | undefined
   let displayed: SetOfRigs | undefined
+  const rig = (model: THREE.Group) => ([1,2,3] as const).map(seat => playerRig(model,seat,backs,shade))
+  const preferred = () => (shown || highQuality ? fine.ready : undefined) ?? standard.ready
 
   function arrange(keepMotion = false) {
-    const next = (shown || highQuality) && fine ? fine : standard
+    let next = preferred()
+    if (!next && group.visible) {
+      if (!standby) {
+        const model = makeStandbyGuardians()
+        standby = {model, rigs:rig(model)}
+      }
+      next = standby
+    }
     const previous = keepMotion ? players : undefined
     if (displayed !== next) {
       if (displayed) group.remove(displayed.model)
@@ -365,75 +393,121 @@ export function createAvatarView(scene: THREE.Scene, prepare: (model: THREE.Grou
       if (shown) p.root.rotation.y = angle
       if (cover || keepMotion) p.update(t, 0, active, counts[p.seat], reduced.matches, 1, cover, fold)
     }
-    // 鉴赏退出时会换回对局模型，立即还原世界坐标供封面射线拾取。
     if (cover || keepMotion) group.updateMatrixWorld(true)
   }
 
-  async function loadRigs(file: string, detailed: boolean) {
-    const { scene: model } = await loader.loadAsync(import.meta.env.BASE_URL + 'models/' + file)
-    if (disposed) { release(model); return }
-    if (detailed) releaseMaterials = finishGuardians(model)
-    const rigs = ([1,2,3] as const).map(seat => playerRig(model,seat,backs,shade))
-    await prepare(model)
-    if (disposed) { release(model); return }
-    return { model, rigs }
+  async function parseModel(bytes: ArrayBuffer, path: string) {
+    let timedOut = false
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const parse = loader.parseAsync(bytes, path).then(result => {
+      if (timedOut) release(result.scene, true)
+      return result.scene
+    })
+    const deadline = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        timedOut = true
+        reject(new Error('茶宠模型解析超时'))
+      }, 9000)
+    })
+    return Promise.race([parse, deadline]).finally(() => clearTimeout(timer))
   }
 
-  let standardFailed = false
-  async function loadStandard() {
-    standardFailed = false
+  async function loadRigs(slot: ModelSlot, controller: AbortController, retry: boolean): Promise<SetOfRigs | undefined> {
+    const directory = import.meta.env.BASE_URL + 'models/'
+    const bytes = await fetchGuardian(directory + slot.file, controller, retry)
+    if (disposed) return
+    const model = await parseModel(bytes, directory)
+    let releaseFinish: (() => void) | undefined
+    let retained = false
     try {
-      standard = await loadRigs('guardians.glb', false)
-      if (!standard) return false
-      arrange()
-      return true
-    } catch {
-      standardFailed = true
-      console.warn('茶宠模型未能载入，保留牌桌模式。')
-      return false
+      if (disposed) return
+      if (slot.detailed) releaseFinish = finishGuardians(model)
+      const rigs = rig(model)
+      await prepare(model)
+      if (disposed) return
+      retained = true
+      return {model, rigs, releaseFinish}
+    } finally {
+      if (!retained) {
+        release(model, true)
+        releaseFinish?.()
+      }
     }
   }
-  let ready = loadStandard()
 
-  // 打开页面时手机可能还在切网。首次坐上牌桌再给基础模型一次机会，
-  // 无需玩家进入鉴赏，也不等待模型才发牌。其他座位状态变化不重复请求。
+  function load(slot: ModelSlot): Promise<boolean> {
+    if (disposed || slot.ready) return Promise.resolve(!disposed && !!slot.ready)
+    if (slot.pending) return slot.pending
+    const controller = slot.controller = new AbortController()
+    const retry = !!slot.attempted
+    slot.attempted = true
+    slot.pending = loadRigs(slot, controller, retry).then(result => {
+      if (!result) return false
+      slot.ready = result
+      if (preferred() !== displayed) arrange(true)
+      for (const listener of listeners) listener()
+      return true
+    }, (error: unknown) => {
+      if (!disposed) {
+        const message = slot.detailed ? '精细模型未能载入，保留当前角色。' : '茶宠模型未能载入，保留牌桌模式。'
+        console.warn(message, error instanceof Error ? error.message : '')
+      }
+      return false
+    }).finally(() => {
+      slot.pending = undefined
+      slot.controller = undefined
+    })
+    return slot.pending
+  }
+  void load(standard)
+
   let retriedOnEntry = false
   function enterTable() {
     group.visible = true
-    if (standard || retriedOnEntry) return
+    if (!displayed) arrange()
+    if (standard.ready || retriedOnEntry) return
     retriedOnEntry = true
-    const first = ready
-    void first.then(ok => {
-      if (ok || disposed || ready !== first || !standardFailed) return
-      ready = loadStandard()
-      if (highQuality) void loadDetail()
+    const inFlight = standard.pending
+    if (inFlight) void inFlight.then(ok => {
+      if (!ok && group.visible && !cover && !shown) void load(standard)
     })
+    else void load(standard)
   }
 
-  // 鉴赏与高画质共用一组精细模型。等待时继续绘制基础版，迟到的响应服从当前选择。
-  async function loadDetail() {
-    if (loading || fine || disposed) return
-    // 仅在玩家再次打开鉴赏、点茶宠或选择高画质时重试，不随画面循环请求。
-    if (standardFailed) ready = loadStandard()
-    if (!(await ready) || !(shown || highQuality) || disposed || loading || fine) return
-    loading = true
-    try {
-      fine = await loadRigs('guardians-detail.glb', true)
-      if ((shown || highQuality) && !disposed) arrange(true)
-    } catch {
-      console.warn('精细模型未能载入，保留基础模型。')
-    } finally {
-      loading = false
+  function recover(slot: ModelSlot) {
+    if (slot.ready) return
+    const inFlight = slot.pending
+    if (!inFlight) void load(slot)
+    else if (slot.retryOnResume !== inFlight) {
+      slot.retryOnResume = inFlight
+      void inFlight.then(ok => {
+        if (slot.retryOnResume === inFlight) slot.retryOnResume = undefined
+        if (!ok && !globalThis.document?.hidden && (!slot.detailed || shown || highQuality)) void load(slot)
+      })
     }
   }
+  function resume() {
+    if (globalThis.document?.hidden) return
+    recover(standard)
+    if (shown || highQuality) recover(fine)
+  }
+  globalThis.document?.addEventListener('visibilitychange', resume)
+  globalThis.window?.addEventListener('online', resume)
 
   return {
-    get ready() { return ready },
+    get ready() { return standard.pending ?? Promise.resolve(!!standard.ready) },
+    onReady(cb) {
+      listeners.add(cb)
+      return () => { listeners.delete(cb) }
+    },
     setHighQuality(enabled) {
       const changed = highQuality !== enabled
       highQuality = enabled
-      if (changed && fine && !shown) arrange(true)
-      if (enabled && !fine) void loadDetail()
+      if (changed && fine.ready && !shown) arrange(true)
+      if (enabled) {
+        void load(standard)
+        void load(fine)
+      }
     },
     cover(enabled) {
       cover = enabled
@@ -459,7 +533,11 @@ export function createAvatarView(scene: THREE.Scene, prepare: (model: THREE.Grou
       spin = 0
       angle = seat === 3 ? .225 : -.225
       arrange()
-      if (seat) void loadDetail()
+      if (!seat) return Promise.resolve(!!standard.ready)
+      const regular = load(standard)
+      const precise = load(fine)
+      // 两个文件互不依赖，任意一个成功即可开始鉴赏。
+      return Promise.race([regular.then(ok => ok || precise), precise.then(ok => ok || regular)])
     },
     holdFan(visible) { if (shown) folded = !visible },
     rotate(delta, velocity = 0) {
@@ -503,8 +581,12 @@ export function createAvatarView(scene: THREE.Scene, prepare: (model: THREE.Grou
     getGroup: () => group,
     getInstances: () => players.map(p => p.root),
     isVisible: () => group.visible,
-    isLoaded: () => players.length === 3,
-    detailState: () => ({detailedReady: !!fine, usingDetail: !!fine && displayed === fine}),
+    isLoaded: () => !!displayed && displayed !== standby,
+    detailState: () => ({
+      detailedReady: !!fine.ready,
+      usingDetail: !!fine.ready && displayed === fine.ready,
+      usingStandby: !!standby && displayed === standby,
+    }),
     update(dt, speed = 1) {
       if (!group.visible) return
       if (shown && !reduced.matches && Math.abs(spin) > .003) {
@@ -525,10 +607,16 @@ export function createAvatarView(scene: THREE.Scene, prepare: (model: THREE.Grou
     dispose() {
       disposed = true
       scene.remove(group)
-      if (standard) release(standard.model)
-      if (fine) release(fine.model)
+      globalThis.document?.removeEventListener('visibilitychange', resume)
+      globalThis.window?.removeEventListener('online', resume)
+      listeners.clear()
+      for (const slot of [standard,fine]) {
+        slot.controller?.abort()
+        if (slot.ready) release(slot.ready.model, true)
+        slot.ready?.releaseFinish?.()
+      }
+      if (standby) release(standby.model)
       if (plinth) release(plinth)
-      releaseMaterials?.()
       backs.dispose()
       shade.dispose()
     },

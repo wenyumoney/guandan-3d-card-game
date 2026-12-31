@@ -1,7 +1,6 @@
 import { readFile } from 'node:fs/promises'
 import { afterEach, expect, it, vi } from 'vitest'
 import { InstancedMesh, Matrix4, Scene, Vector3, type Mesh, type Object3D } from 'three'
-import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
 import { createAvatarView } from './AvatarView'
 
 // 解析实际交付的节点、枢轴和关节；无画布的单测只省略牌背、木纹和脚下阴影贴图。
@@ -16,9 +15,9 @@ afterEach(() => {
 
 async function actors() {
   vi.stubGlobal('matchMedia', () => ({ matches: false }))
-  vi.spyOn(GLTFLoader.prototype, 'loadAsync').mockImplementation(async function (this: GLTFLoader, url) {
+  vi.stubGlobal('fetch', async (url: string) => {
     const data = await readFile(new URL('../../public/models/' + url.split('/').at(-1),import.meta.url))
-    return this.parseAsync(Uint8Array.from(data).buffer, '')
+    return new Response(Uint8Array.from(data))
   })
   const actors = createAvatarView(new Scene(),async () => {})
   expect(await actors.ready).toBe(true)

@@ -195,8 +195,8 @@ for (const [width,height] of [[1440,900],[844,390],[390,844],[568,320]]) {
   })
 }
 
-test('模型不可用时仍可离开鉴赏并开局', async ({ page }) => {
-  await page.route('**/models/guardians.glb', route => route.abort())
+test('两档模型均不可用时仍有临时角色，可离开鉴赏并开局', async ({ page }) => {
+  await page.route(/\/models\/guardians(?:-detail)?\.glb$/, route => route.abort())
   await page.goto('/')
   await page.evaluate(() => (window as any).__THREE_GAME_TEST_HOOKS__.seed(5))
   await page.locator('.menu-gallery-btn').click()
@@ -204,7 +204,9 @@ test('模型不可用时仍可离开鉴赏并开局', async ({ page }) => {
   await page.locator('.gallery-close').click()
   await page.locator('.menu-start').click()
   await expect.poll(async () => (await read(page)).layout.hitPoints.length).toBe(27)
-  expect((await read(page)).avatars.loaded).toBe(false)
+  const fallback = await read(page)
+  expect(fallback.avatars.loaded).toBe(false)
+  expect(fallback.layout.avatars.filter(Boolean)).toHaveLength(3)
 })
 
 test('鉴赏的延迟响应不可重排牌桌或清除选牌，普通开局无需精细模型', async ({page}) => {
@@ -306,6 +308,7 @@ test('基础模型首次失败后点茶宠名重试，精细版与封面随后�
     retries++
     await route.continue()
   })
+  await page.route('**/models/guardians-detail.glb', route => recover ? route.continue() : route.abort())
   await page.goto('/')
   await page.locator('.menu-gallery-btn').click()
   await expect(page.locator('.gallery-tip')).toContainText('载入失败')
@@ -325,6 +328,7 @@ test('基础模型首次失败后点茶宠名重试，精细版与封面随后�
 test('开局缺少基础模型，网络恢复后重选高画质保留手牌和选牌', async ({page}) => {
   let recover = false
   await page.route('**/models/guardians.glb', route => recover ? route.continue() : route.abort())
+  await page.route('**/models/guardians-detail.glb', route => recover ? route.continue() : route.abort())
   await page.addInitScript(() => localStorage.setItem('guandan.prefs', JSON.stringify({quality: 'high'})))
   const failed = page.waitForEvent('console', {predicate: msg => msg.text().includes('茶宠模型未能载入')})
   await page.goto('/')
@@ -342,6 +346,58 @@ test('开局缺少基础模型，网络恢复后重选高画质保留手牌和�
   const after = await read(page)
   expect(after.selectedIds).toEqual(before.selectedIds)
   expect(after.layout.avatars).toHaveLength(3)
+  await page.locator('#btn-play').click()
+  await expect.poll(async () => (await read(page)).state.counts[0]).toBe(27-before.selectedIds.length)
+})
+
+test('普通模型只收到 HTTP 206 时，桌面鉴赏能独立载入精细角色', async ({page}) => {
+  await page.route('**/models/guardians.glb', route => route.fulfill({
+    status:206, headers:{'Content-Type':'model/gltf-binary','Content-Range':'bytes 0-15/1679400'},
+    body:Buffer.from('glTF\x02\x00\x00\x00\x48\xa0\x19\x00abcd','latin1'),
+  }))
+  await page.goto('/')
+  await page.locator('.menu-gallery-btn').click()
+  await expect.poll(async () => (await read(page)).avatars.usingDetail).toBe(true)
+  await expect(page.locator('.gallery-fan')).toBeEnabled()
+  expect((await read(page)).layout.avatars.filter(Boolean)).toHaveLength(1)
+})
+
+test('两次截短的 HTTP 200 只显示轻量角色，切回前台后换回正式模型并保留选牌', async ({ page }) => {
+  let attempts = 0
+  let healthy = false
+  const faults: string[] = []
+  page.on('console', msg => {
+    if (msg.text().includes('茶宠模型文件不完整')) faults.push(msg.text())
+  })
+  await page.route('**/models/guardians.glb', route => {
+    attempts++
+    return healthy ? route.continue() : route.fulfill({
+      status:200, contentType:'model/gltf-binary',
+      body:Buffer.from('glTF\x02\x00\x00\x00\x48\xa0\x19\x00abcdefgh','latin1'),
+    })
+  })
+  await page.goto('/')
+  await page.evaluate(() => window.__THREE_GAME_TEST_HOOKS__!.seed(5))
+  await page.locator('.menu-start').click()
+  await expect(page.locator('#btn-hint')).toBeEnabled()
+  await expect.poll(() => faults.length).toBe(2)
+  await page.locator('#btn-hint').click()
+  const before = await read(page)
+  expect(before.avatars.loaded).toBe(false)
+  expect(before.layout.avatars.filter(Boolean)).toHaveLength(3)
+  expect(before.selectedIds.length).toBeGreaterThan(0)
+
+  healthy = true
+  // 模拟可见状态恢复时浏览器连续发出两种通知，网络请求仍走回环服务器。
+  await page.evaluate(() => {
+    document.dispatchEvent(new Event('visibilitychange'))
+    window.dispatchEvent(new Event('online'))
+  })
+  await expect.poll(async () => (await read(page)).avatars.loaded).toBe(true)
+  expect(attempts).toBe(3)
+  const after = await read(page)
+  expect(after.selectedIds).toEqual(before.selectedIds)
+  expect(after.layout.hitPoints).toHaveLength(27)
   await page.locator('#btn-play').click()
   await expect.poll(async () => (await read(page)).state.counts[0]).toBe(27-before.selectedIds.length)
 })

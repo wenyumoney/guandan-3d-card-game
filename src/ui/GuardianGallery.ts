@@ -64,27 +64,31 @@ export function openGallery(menu: HTMLElement, avatars: AvatarView, renderer: Re
     query('.gallery-mark').textContent = p.mark
     gallery.style.setProperty('--tone', p.color)
     buttons.forEach(b => b.setAttribute('aria-pressed', String(Number(b.dataset.guardian) === seat)))
-    avatars.exhibit(seat)
+    const next = avatars.exhibit(seat)
     if (loaded) audio.inspect(current)
-    else if (waiting !== avatars.ready) {
-      const tip = query('.gallery-tip')
-      tip.textContent = '正在取出茶宠…'
+    else {
+      query('.gallery-tip').textContent = '正在载入茶宠，暂用轻量模型…'
       zoom.disabled = fan.disabled = true
-      waiting = avatars.ready
-      void waiting.then(ok => {
-        if (!gallery.isConnected) {
-          if (ok && menu.isConnected) onExit()
-          return
-        }
-        loaded = ok
-        tip.textContent = ok ? '左右拖动旋转  ·  轻触互动' : '载入失败，点茶宠名重试'
-        zoom.disabled = fan.disabled = !ok
-        if (ok) audio.inspect(current)
+      waiting = next
+      void next.then(ok => {
+        if (gallery.isConnected && waiting === next && !loaded) finishLoad(ok)
       })
     }
   }
+  function finishLoad(ok: boolean) {
+    loaded = ok
+    query('.gallery-tip').textContent = ok
+      ? '左右拖动旋转  ·  轻触互动'
+      : '载入失败，继续显示轻量模型。点茶宠名重试。'
+    zoom.disabled = fan.disabled = !ok
+    if (ok) audio.inspect(current)
+  }
+  const stopReady = avatars.onReady(() => {
+    if (!loaded && avatars.isLoaded()) finishLoad(true)
+  })
   function leave() {
-    avatars.exhibit(null)
+    stopReady()
+    void avatars.exhibit(null)
     gallery.remove()
     menu.classList.remove('viewing')
     onExit()

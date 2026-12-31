@@ -15,7 +15,7 @@ import { SEATS, partnerOf, teamOf, type Seat } from '../core/deal'
 import { levelGain } from '../core/scoring'
 import { mulberry32, shuffleInPlace } from '../core/rng'
 import { type AIContext } from './ai'
-import { counterBomb, economicalMoves, finishAfterPartner } from './tactics'
+import { counterBomb, economicalMoves, finishWhileFollowing } from './tactics'
 import { remainingCards } from './memory'
 
 export { remainingCards } from './memory'
@@ -47,7 +47,7 @@ const PRUNE_LIMIT = 8 // 总候选上限（压预算集中到少量候选，提�
 const PRUNE_STRONG_TYPES = new Set<ComboType>(['single', 'pair', 'triple', 'bomb', 'straight_flush'])
 
 export function pruneCandidates(ctx: AIContext): (Move | null)[] {
-  const finish = finishAfterPartner(ctx)
+  const finish = finishWhileFollowing(ctx)
   if (finish) return [finish]
   let all = economicalMoves(ctx, ctx.table
     ? generateBeating(ctx.hand, ctx.level, ctx.table)

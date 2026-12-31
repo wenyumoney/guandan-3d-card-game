@@ -58,12 +58,20 @@ export class WechatMusic {
     const ctx = this.context()
     if (manual) {
       const wasPlaying = this.state !== 'off'
+      const failed = this.state === 'retry'
+      const canDecode = !!ctx && ctx.state !== 'closed'
+      const mixerPending = this.waitingForContext && ctx?.state !== 'running'
       this.stop()
       this.discard()
       this.buffer = undefined
       this.status('off')
-      this.alternate = wasPlaying && !this.alternate && !!ctx && ctx.state !== 'closed'
-      savePrefs({ wechatMusicBackup: this.alternate })
+      if (failed) {
+        // 重试曲目保持原播放方式。混音器不可用时尝试现有原生播放器，保留已存偏好。
+        this.alternate = this.alternate && canDecode && !mixerPending
+      } else {
+        this.alternate = wasPlaying && !this.alternate && canDecode
+        savePrefs({ wechatMusicBackup: this.alternate })
+      }
     } else {
       // 存档可能来自有 Web Audio 的设备。混音器不可用时仍允许原生播放。
       if (this.alternate && !ctx) {
@@ -188,9 +196,16 @@ export class WechatMusic {
     if (this.request) return
     const request = this.request = new AbortController()
     let timer: ReturnType<typeof setTimeout> | undefined
+    request.signal.addEventListener('abort', () => clearTimeout(timer), { once: true })
     const progress = () => {
       clearTimeout(timer)
-      timer = setTimeout(() => request.abort(), 30_000)
+      timer = setTimeout(() => {
+        if (request !== this.request) return
+        // 解码不响应 AbortSignal。放开当前请求，迟到的解码结果会自行失效。
+        this.request = undefined
+        request.abort()
+        this.status('retry')
+      }, 30_000)
     }
     this.status('starting')
     try {
@@ -242,8 +257,12 @@ export class WechatMusic {
 async function musicBytes(response: Response, progress: () => void): Promise<ArrayBuffer> {
   progress()
   const size = Number(response.headers.get('content-length'))
-  if (!Number.isSafeInteger(size) || size <= 0 || size > 2_000_000 || !response.body?.getReader ||
-      response.headers.get('content-encoding')) return response.arrayBuffer()
+  const checkLength = Number.isSafeInteger(size) && size > 0 && !response.headers.get('content-encoding')
+  if (!checkLength || size > 2_000_000 || !response.body?.getReader) {
+    const bytes = await response.arrayBuffer()
+    if (checkLength && bytes.byteLength !== size) throw Error('配乐传输中断')
+    return bytes
+  }
   const reader = response.body.getReader()
   const data = new Uint8Array(size)
   let offset = 0

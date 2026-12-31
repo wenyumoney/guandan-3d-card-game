@@ -113,14 +113,8 @@ test('微信媒体节点输出全零时，单独采集原生背景音乐仍有�
   expect(rms).toBeGreaterThan(.0001)
 })
 
-test('微信原生播放被拒，备用播放只有配乐信号，静音和回前台不叠音', async ({page}) => {
+async function monitorBackup(page: Page) {
   await page.addInitScript(() => {
-    localStorage.setItem('guandan.prefs', JSON.stringify({fxVolume:0, rainVolume:0}))
-    const play = HTMLMediaElement.prototype.play
-    HTMLMediaElement.prototype.play = function() {
-      if (this.id === 'table-bgm') return Promise.reject(new DOMException('播放被拒', 'NotAllowedError'))
-      return play.call(this)
-    }
     const connect = AudioNode.prototype.connect
     const meters: AnalyserNode[] = []
     AudioNode.prototype.connect = new Proxy(connect, {
@@ -139,9 +133,21 @@ test('微信原生播放被拒，备用播放只有配乐信号，静音和回�
       return samples.some(x => Math.abs(x) > .001)
     }).length })
   })
+  return () => page.evaluate(() => (window as unknown as {sounding(): number}).sounding())
+}
+
+test('微信原生播放被拒，备用播放只有配乐信号，静音和回前台不叠音', async ({page}) => {
+  await page.addInitScript(() => {
+    localStorage.setItem('guandan.prefs', JSON.stringify({fxVolume:0, rainVolume:0}))
+    const play = HTMLMediaElement.prototype.play
+    HTMLMediaElement.prototype.play = function() {
+      if (this.id === 'table-bgm') return Promise.reject(new DOMException('播放被拒', 'NotAllowedError'))
+      return play.call(this)
+    }
+  })
+  const voices = await monitorBackup(page)
   const errors: string[] = []
   page.on('pageerror', e => errors.push(e.message))
-  const voices = () => page.evaluate(() => (window as unknown as {sounding(): number}).sounding())
   await page.goto('/')
   await page.locator('.menu-start').tap()
   await expect(page.locator('#btn-retry-music')).toHaveAttribute('data-state','backup')
@@ -231,6 +237,103 @@ test('微信备用播放在回前台后等待混音器恢复，保留播放方�
   await contextReady(true)
   await expect(retry).toHaveAttribute('data-state', 'backup')
   await expect(player(page)).toHaveCount(0)
+})
+
+test('微信备用解码挂起超过时限，允许重试且迟到的解码不叠音', async ({ page }) => {
+  const voices = await monitorBackup(page)
+  await page.addInitScript(() => {
+    localStorage.setItem('guandan.prefs', JSON.stringify({ fxVolume: 0, rainVolume: 0 }))
+    const play = HTMLMediaElement.prototype.play
+    HTMLMediaElement.prototype.play = function () {
+      if (this.id === 'table-bgm') return Promise.reject(new DOMException('原生播放不可用', 'NotAllowedError'))
+      return play.call(this)
+    }
+    let expire: (() => void) | undefined
+    window.setTimeout = new Proxy(window.setTimeout, {
+      apply(fn, _receiver, args) {
+        const id = Reflect.apply(fn, window, args)
+        const [handler, delay, ...params] = args
+        if (delay === 30_000 && typeof handler === 'function') expire = () => {
+          window.clearTimeout(id)
+          handler(...params)
+        }
+        return id
+      },
+    })
+    let decodedStarts = 0
+    const start = AudioBufferSourceNode.prototype.start
+    AudioBufferSourceNode.prototype.start = function (...args) {
+      decodedStarts++
+      return start.apply(this, args)
+    }
+    let release: (() => Promise<void>) | undefined
+    const decode = OfflineAudioContext.prototype.decodeAudioData
+    OfflineAudioContext.prototype.decodeAudioData = function (bytes, ...callbacks) {
+      const decoded = decode.call(this, bytes, ...callbacks)
+      if (release) return decoded
+      // 音频数据使用真实解码，只挂起首个结果的交付。
+      return new Promise<AudioBuffer>((resolve, reject) => {
+        release = () => decoded.then(resolve, reject).then(() => {})
+      })
+    }
+    Object.assign(window, { decodeProbe: {
+      get held() { return !!release },
+      get starts() { return decodedStarts },
+      expire: () => expire?.(),
+      release: () => release?.(),
+    } })
+  })
+  type DecodeProbe = { decodeProbe: { held: boolean; starts: number; expire(): void; release(): Promise<void> } }
+  await page.goto('/')
+  await page.locator('#front-music').tap()
+  await page.waitForFunction(() => (window as unknown as DecodeProbe).decodeProbe.held)
+  await expect(page.locator('#front-music')).toHaveText('载入音乐…')
+  await page.evaluate(() => (window as unknown as DecodeProbe).decodeProbe.expire())
+  await expect(page.locator('#front-music')).toHaveText('重试音乐')
+  expect(await voices()).toBe(0)
+  await page.locator('#front-music').tap()
+  await expect(page.locator('#front-music')).toHaveText('暂停音乐')
+  await expect.poll(voices).toBe(1)
+  const starts = await page.evaluate(async () => {
+    const probe = (window as unknown as DecodeProbe).decodeProbe
+    await probe.release()
+    return probe.starts
+  })
+  expect(starts).toBe(1)
+  await expect.poll(voices).toBe(1)
+  await expect(player(page)).toHaveCount(0)
+})
+
+test('不支持流式读取的微信拒绝长度不符的曲目，重试保留手动播放器', async ({ page }) => {
+  const voices = await monitorBackup(page)
+  await page.addInitScript(() => {
+    localStorage.setItem('guandan.prefs', JSON.stringify({ fxVolume: 0, rainVolume: 0, wechatMusicBackup: true }))
+    const fetchAudio = window.fetch.bind(window)
+    let truncate = true
+    window.fetch = async function (input, init) {
+      const response = await fetchAudio(input, init)
+      if (truncate && String(input).includes('?playback=decoded')) {
+        truncate = false
+        const bytes = await response.arrayBuffer()
+        const partial = bytes.slice(0, Math.floor(bytes.byteLength / 3))
+        Object.defineProperties(response, {
+          body: { value: null },
+          arrayBuffer: { value: async () => partial },
+        })
+      }
+      return response
+    }
+  })
+  await page.goto('/')
+  await page.locator('#front-music').tap()
+  await expect(page.locator('#front-music')).toHaveText('重试音乐')
+  expect(await voices()).toBe(0)
+  await page.locator('#front-music').tap()
+  await expect(page.locator('#front-music')).toHaveText('暂停音乐')
+  await expect.poll(voices).toBe(1)
+  await expect(page.locator('#btn-retry-music')).toHaveAttribute('data-state', 'backup')
+  await expect(player(page)).toHaveCount(0)
+  expect(await page.evaluate(() => JSON.parse(localStorage.getItem('guandan.prefs')!).wechatMusicBackup)).toBe(true)
 })
 
 test('微信播放请求一直挂起，连续触控也能在限时后自动切换', async ({page}) => {

@@ -51,7 +51,7 @@ function startGame(app: HTMLElement, render: RenderContext) {
   render.onFrame((dt) => tweens.update(dt))
 
   let updateMusic: ((state: MusicState) => void) | undefined
-  const audio = createAudio(() => hud.message('曲目暂不可用，可在设置里点按重试或换曲'), s => updateMusic?.(s))
+  const audio = createAudio(() => hud.message('曲目暂不可用，可在设置里重选曲目或换曲'), s => updateMusic?.(s))
   const avatars = createAvatarView(render.scene, async model => {
     await Promise.all([render.prepare(model), render.ready])
   })
@@ -261,6 +261,7 @@ function startGame(app: HTMLElement, render: RenderContext) {
     }
     function leave() {
       app.dataset.screen = 'table'
+      stopReady()
       hideShortcut?.()
       render.setView('table')
       avatars.cover(false)
@@ -305,7 +306,8 @@ function startGame(app: HTMLElement, render: RenderContext) {
       lastHover = event.timeStamp
       menu.classList.toggle('over-guardian', !!underPointer(event))
     })
-    void avatars.ready.then(present)
+    const stopReady = avatars.onReady(present)
+    present()
   }
 
   const startOnline = (autoJoinRoom?: string, resumeToken?: string): void => {

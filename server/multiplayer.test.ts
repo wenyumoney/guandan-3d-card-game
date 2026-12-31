@@ -133,6 +133,8 @@ describe('联机实测', () => {
     expect((await players[head].next('error')).message).toContain('无效手牌')
 
     // 自由出牌打单张，后手均选择过；首家打完后应由对家接风，再打完形成双下。
+    let firstPass: Extract<PlayerAction, { kind: 'pass' }> | undefined
+    let firstPassTurnId: string | undefined
     let steps = 0
     do {
       const seat = turn.seat
@@ -142,7 +144,26 @@ describe('联机实测', () => {
         const card = hands[seat].shift()!
         action = { kind: 'play', seat, cardIds: [card.id], combo: { type: 'single', rank: singlePower(card, '2'), length: 1 } }
       }
-      players[seat].send({ type: 'player_action', action })
+      if (steps === 1 && action.kind === 'pass') {
+        firstPass = action
+        firstPassTurnId = turn.turnId
+      }
+      if (steps === 5) {
+        // 同一座位在下一墩再次轮到，网络或客户端迟发上一墩的过牌。
+        expect(firstPass?.seat).toBe(seat)
+        const received: ServerMessage['type'][] = []
+        const unsub = players[seat].client.onMessage(message => received.push(message.type))
+        players[seat].send({ type: 'player_action', action: firstPass!, turnId: firstPassTurnId ?? 'old-turn' })
+        players[seat].send({ type: 'ping' })
+        await vi.waitFor(() => expect(received).toContain('pong'))
+        unsub()
+        expect(received).toEqual(['error', 'pong'])
+        expect((await players[seat].next('error')).message).toContain('本次出牌机会已结束')
+        await players[seat].next('pong')
+        expect(firstPassTurnId).toBeTruthy()
+        expect(turn.turnId).not.toBe(firstPassTurnId)
+      }
+      players[seat].send({ type: 'player_action', action, turnId: turn.turnId })
       expect((await same(players, 'action_broadcast')).action).toEqual(action)
       steps++
       if (hands[partner].length === 0) break

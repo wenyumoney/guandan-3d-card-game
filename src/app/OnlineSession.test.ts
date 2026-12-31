@@ -65,6 +65,25 @@ describe('联机相对视角与服务端确认', () => {
     expect(hud.setControls).toHaveBeenLastCalledWith({ canPlay: false, canPass: false, canHint: false })
   })
 
+  it('重连还原当前一墩中穿插在出牌之间的过牌记录，不重放过牌音效', () => {
+    const { hud, audio, receive } = sessionAt(3)
+    const lead = { type: 'single', rank: 3, length: 1 } as const
+    const follow = { type: 'single', rank: 7, length: 1 } as const
+    const sync = {
+      ...start(3), type: 'game_sync', playerId: '3', roomCode: '1234', currentTurn: 0,
+      table: follow, handCounts: [26, 27, 26, 27], finished: [],
+      trickPlays: [
+        { seat: 0, combo: lead, cardIds: ['C-3-1'] },
+        { seat: 2, combo: follow, cardIds: ['H-7-1'] },
+      ],
+      trickPasses: [{ seat: 1, afterPlays: 1 }, { seat: 3, afterPlays: 2 }],
+    } satisfies Extract<ServerMessage, { type: 'game_sync' }>
+    receive(sync)
+    expect(hud.setTrickLog.mock.lastCall![0].map(({ seat, text, isLead }: { seat: Seat; text: string; isLead: boolean }) =>
+      [seat, text === '过', isLead])).toEqual([[1, false, true], [2, true, false], [3, false, false], [0, true, false]])
+    expect(audio.pass).not.toHaveBeenCalled()
+  })
+
   it('结算窗口重连从快照恢复胜负和名次，获胜提示音与茶宠动作各触发一次', () => {
     const { hud, avatars, audio, receive } = sessionAt(1)
     const finished: Seat[] = [3,0,1,2]
@@ -96,6 +115,17 @@ describe('联机相对视角与服务端确认', () => {
     expect(hud.setControls).toHaveBeenLastCalledWith({ canPlay: false, canPass: false, canHint: false })
     play()
     expect(transport.send).not.toHaveBeenCalled()
+  })
+
+  it('同一牌权通知重复到达不解除待确认状态', () => {
+    const { transport, play, receive } = sessionAt(3)
+    const turn = { type: 'turn_notify', seat: 3, table: null, turnId: 'round-a-turn-1' } as const
+    receive(turn)
+    play()
+    receive(turn)
+    play()
+    expect(transport.send).toHaveBeenCalledOnce()
+    expect(transport.send.mock.lastCall![0]).toMatchObject({ turnId: turn.turnId })
   })
 
   it('等待首出时不能抢先发牌，重复操作只发送一次，被拒不扣牌，广播确认才扣牌', () => {

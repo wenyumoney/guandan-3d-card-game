@@ -12,7 +12,7 @@ import { mulberry32, type RandomIndex } from '../src/core/rng'
 import type { Combo } from '../src/core/combos'
 import type { Card, NormalRank } from '../src/core/cards'
 import { decideAction, type AIContext } from '../src/ai/ai'
-import type { PlayerInfo, PlayerAction, ServerMessage } from '../src/net/protocol'
+import type { PlayerInfo, PlayerAction, ServerMessage, TrickPlayExport, TrickPassExport } from '../src/net/protocol'
 export { biggestPayer } from '../src/core/scoring'
 
 // ── 简易 ID 生成 ──
@@ -26,7 +26,7 @@ interface GameStartResult {
   ok: boolean
   error?: string
   startMessages?: Array<Omit<Extract<ServerMessage, { type: 'game_start' }>, 'type'> & { playerId: string }>
-  firstTurn?: { type: 'turn_notify'; seat: Seat; table: null }
+  firstTurn?: Extract<ServerMessage, { type: 'turn_notify' }>
   firstAiSeat?: Seat | null
 }
 
@@ -67,7 +67,16 @@ export class GameCoordinator {
   /** 座位→玩家id映射（null=AI） */
   seatPlayers: (string | null)[]
   /** 当前墩的出牌历史（用于断线重连恢复桌面状态）。leader 在清桌时重置。 */
-  trickPlays: Array<{ seat: Seat; cardIds: string[]; combo: Combo }> = []
+  trickPlays: TrickPlayExport[] = []
+  trickPasses: TrickPassExport[] = []
+  // 每次有效动作更新。重新加载存档时也生成新标识，拒绝旧进程迟到的动作。
+  private currentTurnId = randomUUID()
+
+  get turnId(): string { return this.currentTurnId }
+
+  get turnNotice(): Extract<ServerMessage, { type: 'turn_notify' }> {
+    return { type: 'turn_notify', seat: this.round.current, table: this.round.table, turnId: this.turnId }
+  }
 
   constructor(hands: Card[][], level: NormalRank, aiSeed: number, match: MatchState, seatPlayers: (string | null)[], firstSeat: Seat = 0) {
     this.level = level
@@ -80,13 +89,14 @@ export class GameCoordinator {
   snapshot() {
     return {
       round: this.round, match: this.match, previousWinningLevel: this.previousWinningLevel,
-      lastFinished: this.lastFinished, trickPlays: this.trickPlays, playedCards: this.playedCards,
+      lastFinished: this.lastFinished, trickPlays: this.trickPlays, trickPasses: this.trickPasses,
+      playedCards: this.playedCards,
       returns: this.returns?.snapshot(), rng: this.aiRng.state(),
     }
   }
 
   static restore(saved: ReturnType<GameCoordinator['snapshot']>): GameCoordinator {
-    const { round, match, previousWinningLevel, lastFinished, playedCards, trickPlays, rng } = saved
+    const { round, match, previousWinningLevel, lastFinished, playedCards, trickPlays, trickPasses = [], rng } = saved
     const deck = new Map(makeDeck().map(c => [c.id, c]))
     for (const card of [...round.hands.flat(), ...playedCards]) {
       const original = deck.get(card.id)
@@ -100,6 +110,7 @@ export class GameCoordinator {
     coord.previousWinningLevel = previousWinningLevel
     coord.lastFinished = lastFinished
     coord.trickPlays = trickPlays
+    coord.trickPasses = trickPasses
     coord.playedCards.push(...playedCards)
     coord.aiRng = mulberry32(rng)
     if (saved.returns) coord.returns = PendingReturns.restore(saved.returns, round.hands, round.level)
@@ -137,7 +148,14 @@ export class GameCoordinator {
     if (this.returns) return { ok: false, error: '请稍候，正在还贡' }
     if (action.kind === 'pass') {
       const r = pass(this.round, action.seat)
-      if (r.ok && !this.round.table) this.trickPlays = []
+      if (r.ok) {
+        this.currentTurnId = randomUUID()
+        if (this.round.table) this.trickPasses.push({ seat: action.seat, afterPlays: this.trickPlays.length })
+        else {
+          this.trickPlays = []
+          this.trickPasses = []
+        }
+      }
       return { ok: r.ok, error: r.reason }
     }
     if (action.kind === 'play') {
@@ -153,6 +171,7 @@ export class GameCoordinator {
       }
       const r = play(this.round, action.seat, cards, action.combo)
       if (r.ok) {
+        this.currentTurnId = randomUUID()
         this.playedCards.push(...cards)
         this.trickPlays.push({ seat: action.seat, cardIds: action.cardIds, combo: action.combo })
       }
@@ -540,7 +559,7 @@ export class RoomManager {
     this.save(room)
     return {
       ok: true, startMessages: this.dealMessages(room, coord, prepared),
-      firstTurn: { type: 'turn_notify', seat: firstSeat, table: null },
+      firstTurn: coord.turnNotice,
       firstAiSeat: coord.isAi(firstSeat) ? firstSeat : null,
     }
   }
@@ -603,7 +622,7 @@ export class RoomManager {
     return { type: 'round_end', finished, match: coord.match, tributePreview }
   }
 
-  handleAction(code: string, playerId: string, rawAction: Record<string, unknown>): {
+  handleAction(code: string, playerId: string, rawAction: Record<string, unknown>, turnId?: string): {
     ok: boolean; error?: string; broadcast?: Array<Record<string, unknown>>; turnNotify?: Record<string, unknown>; nextAiSeat?: Seat | null
   } {
     const room = this.rooms.get(code)
@@ -635,7 +654,8 @@ export class RoomManager {
           combo: { type: combo!.type, rank: combo!.rank, length: combo!.length } }
       : { kind: 'pass', seat: p.seat }
 
-    // 校验轮次
+    // 旧版客户端未发送标识，仍按座位验证。新版只允许当前出牌机会的动作。
+    if (turnId !== undefined && turnId !== coord.turnId) return { ok: false, error: '本次出牌机会已结束，请按当前牌桌操作' }
     if (coord.round.current !== p.seat) return { ok: false, error: '还没轮到你' }
 
     // 应用动作
@@ -661,7 +681,7 @@ export class RoomManager {
 
     // 发送 turn_notify
     this.save(room)
-    const turnNotify = { type: 'turn_notify', seat: round.current, table: round.table }
+    const turnNotify = coord.turnNotice
     const nextAiSeat = coord.isAi(round.current) ? round.current : null
     return { ok: true, broadcast, turnNotify, nextAiSeat }
   }
@@ -705,7 +725,7 @@ export class RoomManager {
         }
       } else {
         // 发送 turn_notify
-        const turnNotify = JSON.stringify({ type: 'turn_notify', seat: round.current, table: round.table })
+        const turnNotify = JSON.stringify(coord.turnNotice)
         for (const [, conn] of room.players) {
           if (conn.ws?.readyState === WebSocket.OPEN) conn.ws.send(turnNotify)
         }
@@ -732,7 +752,7 @@ export class RoomManager {
       if (room.coordinator !== coord || room.phase !== 'playing' || !this.hasOnlineSeats(room)) return
       const round = coord.round
       if (round.hands.some(h => h.length !== 27)) return
-      const msg = JSON.stringify({ type: 'turn_notify', seat: round.current, table: round.table })
+      const msg = JSON.stringify(coord.turnNotice)
       for (const p of room.players.values()) {
         if (openingSockets.has(p.ws) && p.ws?.readyState === WebSocket.OPEN) p.ws.send(msg)
       }
@@ -802,6 +822,7 @@ export class RoomManager {
       hand: handCards,
       seatPlayers: sps,
       currentTurn: legacyWaitingSeat ?? coord.round.current,
+      turnId: coord.turnId,
       settling: room.phase === 'settle',
       settlement: room.phase === 'settle' && coord.previousWinningLevel
         ? { previous: coord.previousWinningLevel, match: coord.match } : undefined,
@@ -809,6 +830,7 @@ export class RoomManager {
       handCounts: coord.round.hands.map((h) => h.length),
       finished: coord.round.finished,
       trickPlays: coord.trickPlays,
+      trickPasses: coord.trickPasses,
       playerId,
       roomCode: code,
     }

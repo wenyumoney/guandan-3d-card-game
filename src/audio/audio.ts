@@ -56,6 +56,7 @@ export function createAudio(onMusicError?: () => void, onMusicState?: (s: MusicS
   let music: HTMLAudioElement | null = null
   let musicGain: GainNode | null = null
   let musicNeedsGesture = false
+  let musicRetried = false
   let nativeMusic = false
   const wechat = /MicroMessenger/i.test(navigator.userAgent)
     ? new WechatMusic(() => ctx, state => onMusicState?.(state)) : undefined
@@ -71,6 +72,7 @@ export function createAudio(onMusicError?: () => void, onMusicState?: (s: MusicS
       music = musicGain = master = ctx = null
       nativeMusic = false
       loadedTrack = undefined
+      musicRetried = false
       sounds = rain = undefined
       clearTimeout(switchTimer)
       switchTimer = undefined
@@ -134,6 +136,7 @@ export function createAudio(onMusicError?: () => void, onMusicState?: (s: MusicS
         player.loop = true
         player.preload = 'none'
         player.onerror = () => { if (player.error) onMusicError?.() }
+        player.onplaying = () => { musicRetried = false }
         if (!nativeMusic && ctx && master) {
           const gain = ctx.createGain()
           gain.gain.value = musicVolume
@@ -177,6 +180,7 @@ export function createAudio(onMusicError?: () => void, onMusicState?: (s: MusicS
     }
     if (chosenTrack === next && !music?.error) return
     chosenTrack = next
+    musicRetried = false
     if (switchTimer !== undefined) clearTimeout(switchTimer)
     switchTimer = undefined
     // 用户点选失效曲目时允许重试。后台、静音或关闭配乐时只记录选择。
@@ -248,7 +252,12 @@ export function createAudio(onMusicError?: () => void, onMusicState?: (s: MusicS
       return
     }
     musicNeedsGesture = false
-    if (!music || music.paused) syncMusic()
+    // 初次媒体请求失败后，下一个手势允许原曲重试一次。连续操作不重复请求失败的曲目。
+    if (music?.error && !musicRetried && bgmOn && musicVolume && masterGain()) {
+      musicRetried = true
+      loadedTrack = undefined
+    }
+    if (!music || music.paused || music.error) syncMusic()
   }
 
   // 微信可能在首次触控后才开放媒体能力。只补试已经请求的声音，不替未操作的玩家开播。

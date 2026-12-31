@@ -1,7 +1,7 @@
 import { isWild, singlePower, type Card } from '../core/cards'
 import { beats, beatingCombos, getCombos, isBomb } from '../core/combos'
 import { partnerOf } from '../core/deal'
-import type { Move } from '../core/moves'
+import { generateMoves, type Move } from '../core/moves'
 import type { AIContext, Difficulty } from './ai'
 import { remainingCards } from './memory'
 
@@ -18,10 +18,11 @@ function nextLeadCount(ctx: AIContext): number {
   return ctx.handCounts[ctx.leader] || ctx.handCounts[partnerOf(ctx.leader)]
 }
 
-/** 搭档先走后，整手能跟出就立即锁定剩余的最佳名次。 */
-export function finishAfterPartner(ctx: AIContext): Move | null {
-  if (!ctx.table || ctx.handCounts[partnerOf(ctx.seat)] !== 0) return null
-  const finishes = beatingCombos(ctx.hand, ctx.table, ctx.level)
+/** 整手能接对手时直接走完。搭档仍有牌且占牌权时，沿用让牌策略。 */
+export function finishWhileFollowing(ctx: AIContext): Move | null {
+  const { table, leader, handCounts, seat } = ctx
+  if (!table || (leader === partnerOf(seat) && handCounts[leader] > 0)) return null
+  const finishes = beatingCombos(ctx.hand, table, ctx.level)
   if (!finishes.length) return null
   // 结算前最后一手仍优先用较弱的合法声明。
   const combo = finishes.reduce((weakest, c) => beats(weakest, c) ? c : weakest)
@@ -33,15 +34,11 @@ export function counterBomb(ctx: AIContext, options: Move[], diff: Difficulty): 
   const { table } = ctx
   if (!table || ctx.leader === partnerOf(ctx.seat) ||
       !options.length || options.some(m => !isBomb(m.combo))) return null
-  const partner = ctx.handCounts[partnerOf(ctx.seat)]
-  const out = options.find(m => m.cards.length === ctx.hand.length)
   if (diff === 'easy') return null
   const count = nextLeadCount(ctx)
   if (count === 1 || (diff === 'hard' && ((isBomb(table) && count <= 6) || (table.rank >= 14 && count <= 3)))) {
     return options.reduce((a, b) => beats(a.combo, b.combo) ? b : a)
   }
-  // 队友快走本身不是开炸理由。只剩整手炸弹、可以直接走完时才例外。
-  if (diff === 'hard' && partner <= 2 && table.rank >= 14 && out) return out
   return null
 }
 
@@ -61,9 +58,14 @@ function withoutBombs(ctx: AIContext, moves: Move[]): Move[] {
     }
   }
   const free = (c: Card) => !locked.has(c.id) && !isWild(c, ctx.level)
-  return moves.filter(m => !isBomb(m.combo))
-    .map(m => spareSingle(ctx, m, free))
-    .filter(m => !m.cards.some(c => locked.has(c.id)))
+  const ordinary = moves.filter(m => !isBomb(m.combo))
+  // 代表牌组可能恰好用了炸弹里的牌。用剩余手牌重找等价组合，避免丢掉可正常跟的牌。
+  const needsAlternatives = ordinary.some(m => m.cards.length > 1 && m.cards.some(c => locked.has(c.id)))
+  const candidates = needsAlternatives
+    ? generateMoves(ctx.hand.filter(c => !locked.has(c.id)), ctx.level)
+      .filter(m => !isBomb(m.combo) && (!ctx.table || beats(m.combo, ctx.table)))
+    : ordinary
+  return candidates.map(m => spareSingle(ctx, m, free)).filter(m => !m.cards.some(c => locked.has(c.id)))
 }
 
 const lowest = (ms: Move[]) => ms.reduce((a, b) => a.combo.rank <= b.combo.rank ? a : b)

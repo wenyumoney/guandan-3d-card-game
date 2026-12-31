@@ -35,7 +35,7 @@ export type ClientMessage =
   | { type: 'select_seat'; seat: Seat }
   | { type: 'start_game' }
   | { type: 'set_return_mode'; manual: boolean }
-  | { type: 'player_action'; action: PlayerAction }
+  | { type: 'player_action'; action: PlayerAction; turnId?: string }
   | { type: 'leave_room' }
   | { type: 'ping' }
 
@@ -69,19 +69,24 @@ export type ServerMessage =
   | ({ type: 'return_prompt'; returnWindow: ReturnWindow } & RoundDeal)
   | { type: 'return_mode'; manual: boolean }
   | { type: 'return_ack'; offerId: string }
-  | { type: 'turn_notify'; seat: Seat; table: Combo | null }
+  | { type: 'turn_notify'; seat: Seat; table: Combo | null; turnId?: string }
   | { type: 'action_broadcast'; action: PlayerAction }
   | { type: 'round_end'; finished: Seat[]; match: MatchState; tributePreview: string }
   | { type: 'error'; message: string }
   | { type: 'pong' }
   | { type: 'player_disconnected'; playerId: string; seat: Seat; name: string }
-  | { type: 'game_sync'; manualReturn?: boolean; returnWindow?: ReturnWindow; playerId: string; roomCode: string; settling?: boolean; settlement?: { previous: NormalRank; match: MatchState }; localSeat: Seat; level: NormalRank; matchLevels: [NormalRank, NormalRank]; banker: 0 | 1; hand: CardExport[]; seatPlayers: (SeatPlayer | null)[]; currentTurn: Seat; table: Combo | null; handCounts: number[]; finished: Seat[]; trickPlays: TrickPlayExport[] }
+  | { type: 'game_sync'; manualReturn?: boolean; returnWindow?: ReturnWindow; playerId: string; roomCode: string; settling?: boolean; settlement?: { previous: NormalRank; match: MatchState }; localSeat: Seat; level: NormalRank; matchLevels: [NormalRank, NormalRank]; banker: 0 | 1; hand: CardExport[]; seatPlayers: (SeatPlayer | null)[]; currentTurn: Seat; turnId?: string; table: Combo | null; handCounts: number[]; finished: Seat[]; trickPlays: TrickPlayExport[]; trickPasses?: TrickPassExport[] }
 
 // ── Card 的序列化形式（Card.id 包含所有信息，但为清晰仍拆分） ──
 export interface TrickPlayExport {
   seat: Seat
   cardIds: string[]
   combo: Combo
+}
+// afterPlays 是这次过牌之前已出过的手数，用于还原本墩顺序。
+export interface TrickPassExport {
+  seat: Seat
+  afterPlays: number
 }
 export interface CardExport {
   id: string

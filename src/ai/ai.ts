@@ -10,7 +10,7 @@ import { planHand, structureCardIds } from './plan'
 import { partnerOf, type Seat } from '../core/deal'
 import { decideHard } from './sim'
 import { remainingCards } from './memory'
-import { counterBomb, economicalMoves, finishAfterPartner, opponentClose } from './tactics'
+import { counterBomb, economicalMoves, finishWhileFollowing, opponentClose } from './tactics'
 
 export type Difficulty = 'easy' | 'normal' | 'hard'
 
@@ -77,7 +77,7 @@ function decideLead(ctx: AIContext, diff: Difficulty): Move | null {
 /** 简单和普通直接选牌，困难用同一套队友配合策略作为模拟基准。 */
 export function decideHeuristic(ctx: AIContext, diff: Difficulty): Move | null {
   if (ctx.table === null) return decideLead(ctx, diff)
-  const finish = finishAfterPartner(ctx)
+  const finish = finishWhileFollowing(ctx)
   if (finish) return finish
 
   const beating = economicalMoves(ctx, generateBeating(ctx.hand, ctx.level, ctx.table))

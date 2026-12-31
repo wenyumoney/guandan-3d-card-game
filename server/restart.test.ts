@@ -122,6 +122,7 @@ it('进程突然终止后四席恢复原局，继续出牌。正常关闭再次�
       expect(sync.currentTurn).toBe(next(2))
       expect(sync.table).toEqual(combo)
       expect(sync.trickPlays).toEqual([{seat:first, cardIds:[card.id], combo}])
+      expect(sync.trickPasses).toEqual([{ seat: next(1), afterPlays: 1 }])
     }
     for (const s of [next(2), next(3)]) {
       peers[s].send({type:'player_action',action:{kind:'pass',seat:s}})
@@ -134,6 +135,7 @@ it('进程突然终止后四席恢复原局，继续出牌。正常关闭再次�
       expect(sync.currentTurn).toBe(first)
       expect(sync.table).toBeNull()
       expect(sync.trickPlays).toEqual([])
+      expect(sync.trickPasses).toEqual([])
     }
     for (const p of peers) {
       p.send({type:'leave_room'})
