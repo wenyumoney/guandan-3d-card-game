@@ -202,7 +202,16 @@ describe('联机实测', () => {
       expect(deal.level).toBe('5')
       expect(deal.openingNotice).toMatch(/贡/)
     }
-    await same(players, 'turn_notify')
+    const opening = await same(players, 'turn_notify')
+    for (const deal of next) {
+      expect(deal.tributeInfo?.firstSeat).toBe(opening.seat)
+      expect(deal.tributeInfo?.automatic).toEqual(deal.tribute?.slice(2).map(t => t.from) ?? [])
+    }
+    host.client.forceDrop()
+    const restored = await host.next('game_sync')
+    expect(restored.tributeInfo).toEqual(next[0].tributeInfo)
+    expect(restored.tribute).toEqual(next[0].tribute)
+    expect(restored.currentTurn).toBe(opening.seat)
     expect(ai).not.toHaveBeenCalled()
   }, 25000)
 

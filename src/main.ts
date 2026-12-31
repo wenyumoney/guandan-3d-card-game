@@ -12,6 +12,7 @@ import { canvasPoint } from './render/pointer'
 import { createHud } from './ui/Hud'
 import { soundIcon, rainIcon } from './ui/icons'
 import { createMenu } from './ui/Menu'
+import { mobileRecovery } from './ui/MobileRecovery'
 import { readSeatToken, recentTable } from './net/SeatStorage'
 import { showTableShortcut } from './ui/TableShortcut'
 import { openGallery } from './ui/GuardianGallery'
@@ -163,7 +164,7 @@ function startGame(app: HTMLElement, render: RenderContext) {
 
   // 用点击或键盘手势同步解锁，移动端中断或自动播放被拒后允许下次操作重试。
   const unlock = (event?: Event): void => {
-    if (event?.target instanceof Element && event.target.closest('#front-controls, #btn-mute, #btn-retry-music')) return
+    if (event?.target instanceof Element && event.target.closest('#front-controls, #btn-mute, #btn-retry-music, .mobile-recovery')) return
     if (event instanceof KeyboardEvent && ['Tab','Shift','Control','Alt','Meta'].includes(event.key)) return
     // 微信先发起曲目播放，避免较大的牌声音效库挡在首段音乐之前。
     audio.startBgm()
@@ -193,12 +194,13 @@ function startGame(app: HTMLElement, render: RenderContext) {
       const label = audio.isMuted() || !total.valueAsNumber ? '开启声音' : '播放音乐'
       front.textContent = s === 'off' ? label : s === 'retry' ? '重试音乐' : s === 'starting' ? '载入音乐…' : '暂停音乐'
       front.setAttribute('aria-pressed', String(s === 'playing' || s === 'backup'))
-      retry.textContent = s === 'off' ? label : s === 'retry' ? '重试音乐'
+      retry.textContent = s === 'off' ? label : s === 'retry' && audio.musicOutput?.() === 'decoded'
+        ? '切回默认' : s === 'retry' ? '重试音乐'
         : s === 'backup' ? '切回默认' : '备用播放'
       retry.dataset.state = s
     }
     updateMusic(state)
-    const playMusic = () => {
+    const restoreLevels = () => {
       // 仅在明确点播放时恢复零音量。普通进桌、后台切换和重连均尊重已保存的静音选择。
       if (!total.valueAsNumber) {
         hud.setVolume(1)
@@ -211,8 +213,19 @@ function startGame(app: HTMLElement, render: RenderContext) {
         savePrefs({musicVolume: lastVolume})
       }
       if (audio.isMuted()) { hud.setMuted(false); changeMute(false) }
+    }
+    const playMusic = () => {
+      restoreLevels()
       unlock()
     }
+    mobileRecovery(app.querySelector<HTMLElement>('#hud-settings')!, avatars, audio, () => {
+      restoreLevels()
+      if (!app.querySelector<HTMLInputElement>('#set-fx')!.valueAsNumber) {
+        hud.setFxVolume(DEFAULT_FX_VOLUME)
+        audio.setFxVolume(DEFAULT_FX_VOLUME)
+        savePrefs({fxVolume: DEFAULT_FX_VOLUME})
+      }
+    }, () => state)
     front.addEventListener('click', () => {
       if (state === 'off') playMusic()
       else if (state === 'retry') audio.retryMusic?.()
@@ -225,6 +238,7 @@ function startGame(app: HTMLElement, render: RenderContext) {
     })
     retry.addEventListener('click', () => {
       if (state === 'off') playMusic()
+      else if (state === 'retry' && audio.musicOutput?.() === 'decoded') audio.selectMusicOutput?.('native')
       else audio.retryMusic?.()
     })
   }

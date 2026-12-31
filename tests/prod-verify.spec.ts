@@ -43,9 +43,11 @@ test('生产构建：加载、canvas 非空、调试钩子已移除', async ({ p
   expect(errors.filter((e) => !e.includes('favicon'))).toEqual([])
 })
 
-for (const delayed of [false, true]) test(delayed
+for (const mode of ['manual', 'auto', 'delayed'] as const) test(mode === 'delayed'
   ? '生产入口双向延迟，出牌已被接受却未收到回执时断线，恢复后只扣一次牌'
+  : mode === 'auto' ? '生产入口四席默认自动还贡，第二副首出前展示、回座可查'
   : '生产入口同端口四人联机，邀请链接、页面重载保座、丢失结算后的原位恢复与下一副', async ({browser, baseURL}, info) => {
+  const delayed = mode === 'delayed'
   test.setTimeout(delayed ? 120_000 : 360_000)
   const errors: string[] = []
   const names = ['云杉', '翠竹', '青松', '白杨']
@@ -181,7 +183,7 @@ for (const delayed of [false, true]) test(delayed
     const sync = visitor.frames.find(m => m.type === 'game_sync')!
     expect(sync).toMatchObject({localSeat: visitor.seat, currentTurn: first, playerId: start.seatPlayers[visitor.seat]!.playerId})
     expect(sync.hand).toEqual(start.hand)
-    if (!delayed) {
+    if (mode === 'manual') {
       await Promise.all(players.map(async p => {
         await p.press('#btn-settings')
         const button = p.page.locator('#btn-return-mode')
@@ -233,7 +235,7 @@ for (const delayed of [false, true]) test(delayed
     await visitor.page.waitForTimeout(850)
     await visitor.page.screenshot({ path: info.outputPath('phone-resumed.png') })
     await host.page.screenshot({ path: info.outputPath('pc-online.png') })
-    await completeRound(players, info, errors)
+    await completeRound(players, info, errors, mode === 'manual')
     expect(errors).toEqual([])
   } finally {
     try {
@@ -253,7 +255,7 @@ interface Screen {
 }
 
 /** 操作生产包界面打完整副。浏览器无测试钩子，消息只读，不通过脚本写牌局状态。 */
-async function completeRound(players: Screen[], info: TestInfo, errors: string[]) {
+async function completeRound(players: Screen[], info: TestInfo, errors: string[], manual: boolean) {
   const host = players[0]
   const turns = () => host.frames.filter(m => m.type === 'turn_notify')
   const broadcasts = (p: Screen) => p.frames.filter(m => m.type === 'action_broadcast').map(m => m.action)
@@ -332,7 +334,12 @@ async function completeRound(players: Screen[], info: TestInfo, errors: string[]
   await host.page.screenshot({path:info.outputPath('pc-result.png')})
   const prompt = (p: Screen) => p.frames.find(m => m.type === 'return_prompt')
   await expect.poll(() => players.every(p => prompt(p) || deals(p).length === 2), {timeout: 14000}).toBe(true)
-  if (prompt(host)) {
+  if (!manual) {
+    for (const p of players) {
+      expect(prompt(p)).toBeUndefined()
+      expect(p.sent.some(a => a.kind === 'tributeReturn')).toBe(false)
+    }
+  } else if (prompt(host)) {
     const receivers = players.filter(p => prompt(p)!.returnWindow.choices?.length)
     const winners = ended(host)!.finished
     expect(receivers).toHaveLength(winners[0] % 2 === winners[1] % 2 ? 2 : 1)
@@ -374,14 +381,50 @@ async function completeRound(players: Screen[], info: TestInfo, errors: string[]
     expect(deals(host)[1].openingNotice).toContain('抗贡')
     console.log('生产入口抗贡，无需还牌')
   }
-  expect(players.every(p => deals(p)[1].manualReturn)).toBe(true)
+  expect(players.map(p => deals(p)[1].manualReturn)).toEqual([manual, manual, manual, manual])
+  const infoBySeat = deals(host)[1].tributeInfo!
+  const pairs = infoBySeat.kang ? 0 : infoBySeat.double ? 2 : 1
+  const actualTransfers = deals(host)[1].tribute ?? []
+  expect(actualTransfers).toHaveLength(2 * pairs)
+  expect(infoBySeat.automatic).toEqual(manual ? [] : actualTransfers.slice(pairs).map(t => t.from))
+  await Promise.all(players.map(async p => {
+    expect(deals(p)[1].tributeInfo).toEqual(infoBySeat)
+    const summary = p.page.locator('#tribute-panel')
+    await expect(summary).toBeVisible()
+    const lead = ['你','下家','队友','上家'][(infoBySeat.firstSeat - p.seat + 4) % 4]
+    await expect(summary.locator('strong')).toContainText(lead + '先出')
+    await expect(summary.locator('.tribute-pair')).toHaveCount(pairs)
+    await expect(summary.locator('.tribute-pair').filter({hasText: '自动还贡'})).toHaveCount(manual ? 0 : pairs)
+    await expect(summary).toHaveCSS('opacity', '1')
+  }))
+  await players[1].page.screenshot({path:info.outputPath('phone-tribute.png')})
   checkDeck(1)
   await expect.poll(() => turns().length,{timeout: 10000}).toBe(history.length+1)
   await Promise.all(players.map(async p => {
     await expect(p.page.locator('#hud-banner')).toBeHidden()
     await expect(p.page.locator('#hud .seat .cnt')).toHaveText(['27','27','27','27'])
   }))
+  expect(turns().at(-1)!.seat).toBe(infoBySeat.firstSeat)
   await host.page.screenshot({path:info.outputPath('pc-next.png')})
+  await players[1].page.locator('#btn-log-toggle').tap()
+  await expect(players[1].page.locator('#tribute-panel')).toBeHidden()
+  await expect(players[1].page.locator('#tribute-log')).toBeVisible()
+  if (!manual) {
+    const phone = players[1]
+    const record = await phone.page.locator('#tribute-log').innerText()
+    const syncCount = phone.frames.filter(m => m.type === 'game_sync').length
+    await phone.page.reload()
+    await phone.page.locator('#front-rejoin').tap()
+    await expect.poll(() => phone.frames.filter(m => m.type === 'game_sync').length).toBe(syncCount + 1)
+    const restored = phone.frames.filter(m => m.type === 'game_sync').at(-1)!
+    expect(restored.tributeInfo).toEqual(infoBySeat)
+    expect(restored.tribute ?? []).toEqual(actualTransfers)
+    expect(restored.hand).toEqual(deals(phone)[1].hand)
+    await expect(phone.page.locator('#tribute-panel')).toBeHidden()
+    await phone.page.locator('#btn-log-toggle').tap()
+    await expect(phone.page.locator('#tribute-log')).toBeVisible()
+    expect(await phone.page.locator('#tribute-log').innerText()).toBe(record)
+  }
   console.log('生产界面完整对局',JSON.stringify({
     actions:history.length, plays:history.filter(m => m.kind==='play').length,
     bySeat:players.map(p=>p.sent.filter(a => a.kind !== 'tributeReturn').length), finished:ended(host)!.finished, nextLevel:deals(host)[1].level,
@@ -445,3 +488,88 @@ for (const chunk of ['index', 'vendor-three']) {
     await expect(retry).toHaveCount(0)
   })
 }
+
+for (const manual of [false, true]) test(manual
+  ? '手机生产入口在配乐、音效及备用地址均失败时，在原房间手动恢复'
+  : '手机生产入口在模型、配乐和音效的常规地址均失败时，自动切换备用资源', async ({ browser, baseURL }, info) => {
+  test.setTimeout(60_000)
+  const context = await browser.newContext({
+    baseURL, viewport: { width: 844, height: 390 }, hasTouch: true, isMobile: true,
+    userAgent: 'Mozilla/5.0 (Linux; Android 12; HUAWEI; wv) AppleWebKit/537.36 Chrome/109.0 Mobile Safari/537.36 MicroMessenger/8.0',
+  })
+  const errors: string[] = []
+  const requests: string[] = []
+  try {
+    const page = await context.newPage()
+    page.on('pageerror', e => errors.push(e.message))
+    page.on('request', r => {
+      const path = new URL(r.url()).pathname
+      if (path.startsWith('/compat/')) requests.push(path)
+    })
+    await page.route(/\.(glb|wav|mp3)(\?|$)/, route => route.fulfill({status: 503, body: ''}))
+    let outage = manual
+    await page.route('**/compat/*.bin', route => outage && !route.request().url().endsWith('guardians.bin')
+      ? route.fulfill({ status: 503, body: '' }) : route.continue())
+    // 从实际扬声器前的输出节点取样，不依赖开发版接口或“正在播放”文案。
+    await page.addInitScript(() => {
+      const connect = AudioNode.prototype.connect
+      const meters: AnalyserNode[] = []
+      AudioNode.prototype.connect = new Proxy(connect, {
+        apply(fn, source: AudioNode, args) {
+          if (args[0] === source.context.destination) {
+            const meter = source.context.createAnalyser()
+            Reflect.apply(fn, source, [meter])
+            meters.push(meter)
+          }
+          return Reflect.apply(fn, source, args)
+        },
+      })
+      Object.assign(window, { audioRms: () => meters.filter(m => m.context.state === 'running').map(m => {
+        const data = new Float32Array(m.fftSize)
+        m.getFloatTimeDomainData(data)
+        return Math.sqrt(data.reduce((s, v) => s + v * v, 0) / data.length)
+      }) })
+    })
+    const levels = () => page.evaluate(() => (window as unknown as {audioRms(): number[]}).audioRms())
+    await page.goto('/')
+    await page.locator('.menu-online').tap()
+    await page.locator('#btn-create').tap()
+    await page.locator('#seat-0').tap()
+    await page.locator('#btn-start').tap()
+    const room = page.locator('#hud-room-code')
+    await expect(room).toHaveText(/\d{4}/)
+    const original = await room.innerText()
+    await page.locator('#btn-settings').tap()
+    await expect(page.locator('#mobile-model-state')).toHaveText('标准模型')
+    if (manual) {
+      await expect(page.locator('#mobile-sound-state')).toHaveText('配乐待重试 · 音效待重试')
+      expect((await levels()).every(n => n === 0)).toBe(true)
+      const recover = page.getByRole('button', { name: '恢复声音并试听' })
+      await expect(recover).toBeInViewport()
+      outage = false
+      await recover.tap()
+    }
+    await expect(page.locator('#mobile-sound-state')).toHaveText('备用配乐 · 音效就绪')
+    await expect(page.locator('#table-bgm')).toHaveCount(0)
+    // 关闭游戏音效，独立测量配乐。随后总静音，确认没有残留播放器。
+    await page.locator('#set-fx').fill('0')
+    await expect.poll(async () => (await levels()).filter(v => v > .0002).length).toBe(1)
+    await page.screenshot({path: info.outputPath('mobile-sound.png')})
+    await page.locator('#btn-settings-close').tap()
+    await page.locator('#btn-mute').tap()
+    await expect.poll(async () => (await levels()).every(n => n === 0)).toBe(true)
+    await expect(room).toHaveText(original)
+    await expect(page.locator('#hud-reconnect')).toBeHidden()
+    await expect(page.locator('#hud .seat[data-seat="0"] .cnt')).toHaveText('27')
+    await page.screenshot({path: info.outputPath('mobile-recovered.png')})
+    const audio = ['/compat/misty-bridge-mobile.bin', '/compat/teahouse-foley.bin']
+    expect(requests.sort()).toEqual(['/compat/guardians.bin', ...audio, ...(manual ? audio : [])].sort())
+    expect(errors).toEqual([])
+    await page.locator('#btn-settings').tap()
+    page.once('dialog', dialog => dialog.accept())
+    await page.locator('#btn-leave-table').tap()
+    await expect(page.locator('.menu-online')).toBeVisible()
+  } finally {
+    await context.close()
+  }
+})

@@ -16,7 +16,7 @@ function fixture(viewer: Seat = seat) {
   const choices = returnChoices(hands[seat], '5').map(card => card.id)
   const selected = hands[seat].find(card => card.rank === '4')!
   for (const t of tribute.transfers) moveCard(hands, t.from, t.to, t.card)
-  const offer: ReturnWindow = { offerId: 'second', remainingMs: 20_000, to: tribute.transfers[0].from, choices }
+  const offer: ReturnWindow = { received: { suit: 'JOKER', rank: 'sj' }, offerId: 'second', remainingMs: 20_000, to: tribute.transfers[0].from, choices }
   function snapshot(): RoundDeal {
     return {
       seed: 0, localSeat: viewer, level: '5', matchLevels: ['2', '5'], banker: 1,
@@ -26,7 +26,12 @@ function fixture(viewer: Seat = seat) {
   }
   const prompt = snapshot()
   for (const t of tribute.returns) moveCard(hands, t.from, t.to, t.from === seat ? selected : t.card)
-  return { choices, selected, prompt, offer, complete: snapshot() }
+  const complete = snapshot()
+  const payments = [...tribute.transfers, ...tribute.returns].map(({ from, to, card }, index) => {
+    const { suit, rank } = index === 2 ? selected : card
+    return { from, to, card: { suit, rank } }
+  })
+  return { choices, selected, prompt, offer, complete, payments }
 }
 
 async function connect(page: Page, legacy = false, viewer: Seat = seat) {
@@ -153,6 +158,58 @@ for (const [width, height] of [[1280, 720], [568, 320]] as const) {
   const touch = width < 800
   test.describe(`联机手选还贡 · ${width}`, () => {
     test.use({ viewport: { width, height }, isMobile: touch, hasTouch: touch, deviceScaleFactor: touch ? 2 : 1 })
+    test('自动双贡、抗贡在首出前可见，清墩和重连仍能查，换场清除', async ({page}, info) => {
+      await page.emulateMedia({ reducedMotion: 'reduce' })
+      const { send, sync, drop, actions } = await connect(page)
+      const press = () => touch ? page.locator('#btn-log-toggle').tap() : page.locator('#btn-log-toggle').click()
+      const panel = page.locator('#tribute-panel')
+      const record = page.locator('#tribute-log')
+      const { complete } = fixture()
+      const prepared = deal(14, previous)
+      const auto = computeTribute(previous, prepared.hands, '5')
+      for (const t of [...auto.transfers, ...auto.returns]) moveCard(prepared.hands, t.from, t.to, t.card)
+      const next: RoundDeal = { ...complete, manualReturn: false, hand: prepared.hands[seat],
+        tribute: [...auto.transfers, ...auto.returns],
+        tributeInfo: { double: true, kang: false, firstSeat: 2, automatic: [1, 3] } }
+      send({ type: 'game_start', ...next })
+      await expect(panel).toBeVisible()
+      await expect(panel.locator('strong')).toHaveText('双贡 · 下家先出')
+      await expect(panel.locator('.tribute-pair')).toHaveText(['下家进贡小王你自动还贡♦2', '上家进贡♣A队友自动还贡♠2'])
+      await expect(page.locator('#btn-hint')).toBeDisabled()
+      await expect(page.locator('#btn-play')).toBeDisabled()
+      await expect(page.locator('#hud .seat .cnt')).toHaveText(['27','27','27','27'])
+      await page.waitForTimeout(1250)
+      const inBounds = (el: Element) => {
+        const r = el.getBoundingClientRect()
+        return r.left >= 0 && r.right <= innerWidth && r.top >= 0 && r.bottom < innerHeight * .68
+      }
+      expect(await panel.evaluate(inBounds)).toBe(true)
+      await page.screenshot({path: info.outputPath('auto-' + width + '.png')})
+      send({ type: 'turn_notify', seat: 2, table: null })
+      await expect(panel).toBeHidden()
+      await press()
+      await expect(record).toBeVisible()
+      await expect(record.locator('.tribute-pair')).toHaveCount(2)
+      await press()
+      await drop()
+      sync(next)
+      await expect(page.locator('#hud-reconnect')).toBeHidden()
+      await expect(panel).toBeHidden()
+      await press()
+      await expect(record).toBeVisible()
+      await expect(record).toContainText('队友自动还贡♠2')
+      expect(await record.evaluate(inBounds)).toBe(true)
+      await page.screenshot({path: info.outputPath('log-' + width + '.png')})
+      await press()
+      send({ ...complete, type: 'game_start', tributeInfo: { double: false, kang: true, firstSeat: 3, automatic: [] } })
+      await expect(panel.locator('strong')).toHaveText('单贡 · 抗贡 · 队友先出')
+      await expect(panel).toContainText('双大王')
+      await expect(panel.locator('.tribute-pair')).toHaveCount(0)
+      send({ ...complete, type: 'game_start', openingNotice: '翻到 ♠2 · 你先出' })
+      await expect(panel).toBeHidden()
+      await expect(record).toBeEmpty()
+      expect(actions()).toEqual([])
+    })
     test('设置、双贡、断线恢复、只交一次、继续跟牌', async ({ page }, info) => {
       const errors: string[] = []
       page.on('pageerror', e => errors.push(e.message))
@@ -160,7 +217,7 @@ for (const [width, height] of [[1280, 720], [568, 320]] as const) {
       const choose = ({ x, y }: Point) => touch ? page.touchscreen.tap(x, y) : page.mouse.click(x, y)
       const read = () => page.evaluate(() => window.__THREE_GAME_DIAGNOSTICS__!() as Diagnostics)
       const { send, sent, sync, drop, actions } = await connect(page)
-      const { prompt, offer, selected, choices, complete } = fixture()
+      const { prompt, offer, selected, choices, complete, payments } = fixture()
       const mode = page.locator('#btn-return-mode')
       const play = page.locator('#btn-play')
       const guide = page.locator('#return-guide')
@@ -181,6 +238,8 @@ for (const [width, height] of [[1280, 720], [568, 320]] as const) {
       send({ type: 'return_prompt', ...prompt, returnWindow: offer })
       const ready = async () => {
         await expect(guide).toBeVisible()
+        await expect(page.locator('#return-received')).toHaveText('下家进贡给你 小王')
+        await expect(page.locator('#tribute-log')).toBeEmpty()
         await expect(play).toHaveText('还贡')
         await expect(play).toBeDisabled()
         await expect(page.locator('#btn-pass')).toBeDisabled()
@@ -224,7 +283,11 @@ for (const [width, height] of [[1280, 720], [568, 320]] as const) {
       await expect(page.locator('#btn-hint')).toBeDisabled()
 
       // 下家用收到的还牌首出，其余两家过，本家应能正常跟牌。
-      send({ type: 'game_start', ...complete })
+      send({ type: 'game_start', ...complete, tribute: payments,
+        tributeInfo: { double: true, kang: false, firstSeat: 2, automatic: [3] } })
+      await expect(page.locator('#tribute-panel')).toBeVisible()
+      await expect(page.locator('#tribute-panel')).toHaveCSS('opacity', '1')
+      await expect(page.locator('#tribute-panel .tribute-pair').first()).toHaveText(/^下家进贡小王你还贡.4$/)
       send({ type: 'turn_notify', seat: 2, table: null })
       await expect(counts).toHaveText(['27', '27', '27', '27'])
       await expect(guide).toBeHidden()
@@ -239,6 +302,15 @@ for (const [width, height] of [[1280, 720], [568, 320]] as const) {
       }
       send({ type: 'turn_notify', seat, table })
       await expect(page.locator('#btn-hint')).toBeEnabled()
+      await press('#btn-log-toggle')
+      await expect(page.locator('#tribute-log')).toBeVisible()
+      await expect(page.locator('#hud-log .tlog-entry')).toHaveCount(3)
+      expect(await page.locator('#hud-log .tlog-entry.latest').evaluate(el => {
+        const r = el.getBoundingClientRect(), log = el.parentElement!.getBoundingClientRect()
+        return r.top >= log.top - 1 && r.bottom <= log.bottom + 1
+      })).toBe(true)
+      await page.screenshot({path: info.outputPath('played-log-' + width + '.png')})
+      await press('#btn-log-toggle')
       await press('#btn-hint')
       await press('#btn-play')
       await expect.poll(actions).toHaveLength(2)

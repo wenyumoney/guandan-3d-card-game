@@ -22,3 +22,30 @@ export async function readAudio(
     clearTimeout(timer)
   }
 }
+
+// 某些内置浏览器的媒体请求和 fetch 都会拿到截断数据。常规播放失败
+// 或用户主动恢复声音时，从同源兼容入口请求一次完整二进制文件。
+export function compatibleAudio(name: string, signal?: AbortSignal): Promise<ArrayBuffer> {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest()
+    xhr.open('GET', import.meta.env.BASE_URL + 'compat/' + name + '.bin')
+    xhr.responseType = 'arraybuffer'
+    xhr.timeout = 30_000
+    const abort = () => xhr.abort()
+    const fail = () => reject(new Error('备用音频读取失败'))
+    if (signal?.aborted) return fail()
+    xhr.onload = () => {
+      const bytes = xhr.response
+      const size = Number(xhr.getResponseHeader('content-length'))
+      if (xhr.status !== 200 || !(bytes instanceof ArrayBuffer) || !bytes.byteLength ||
+          (size > 0 && !xhr.getResponseHeader('content-encoding') && size !== bytes.byteLength)) {
+        return fail()
+      }
+      resolve(bytes)
+    }
+    xhr.onerror = xhr.onabort = xhr.ontimeout = fail
+    xhr.onloadend = () => signal?.removeEventListener('abort', abort)
+    signal?.addEventListener('abort', abort, { once: true })
+    xhr.send()
+  })
+}

@@ -114,7 +114,39 @@ button { font-family: inherit; }
   position: absolute; left: 2%; top: 62%; bottom: auto; transform: none; color: #ffedc1;
   background: #031a26e3; border-radius: 6px; font-size: clamp(12px,1.9cqh,19px); padding: 5px 10px; max-width: 32cqw;
 }
-#hud #return-guide {
+#hud #tribute-panel {
+  position: absolute; top: 42%; left: 50%; transform: translate(-50%,-50%);
+  padding: .55em 1.2em; color: #fff5dd; text-align: center; pointer-events: none;
+  background: linear-gradient(155deg,#163e39f7,#061d23f7); border: 1px solid #dbb773;
+  box-shadow: 0 .3em 1.3em #0517168c, inset 0 0 0 3px #d6b5791f; border-radius: .72em;
+  font: 500 clamp(12px,2.35cqh,23px)/1.5 "Microsoft YaHei","PingFang SC",sans-serif;
+}
+#hud #tribute-panel small { display: block; font-size: .86em; color: #c1ddd5; margin-top: .22em; }
+#hud :is(#tribute-panel,#tribute-log) strong { display: block; color: #ffdc94; font-size: 1.09em; }
+#hud .tribute-pair { display: flex; align-items: center; margin-top: .3em; gap: .65em; }
+#hud .tribute-pair span { white-space: nowrap; }
+#hud .tribute-pair span + span::before { content: '→'; color: #e1bd76; margin-right: .65em; }
+#hud .tribute-pair b {
+  display: inline-block; min-width: 2.25em; text-align: center; padding: .06em .22em; margin-left: .4em;
+  color: #122630; background: #fff9ea; border-radius: .25em; box-shadow: 0 2px 2px #010f16a6;
+}
+#hud .tribute-pair .red-face { color: #ae231d; }
+#hud .tricklog.show-mobile { display: flex !important; flex-direction: column; height: auto; bottom: auto; }
+#hud .tricklog .tricklog-inner { height: auto; min-height: 0; }
+#hud .tricklog .tricklog-inner:empty { display: none; }
+#hud #tribute-log {
+  flex: none; padding: .5em .65em; font-size: clamp(12px,1.75cqh,17px);
+  line-height: 1.45; color: #fff5dd; border-bottom: 1px solid #d7b27066;
+}
+#hud #tribute-log .tribute-pair { display: grid; gap: .16em; }
+#hud #tribute-log span + span::before { content: none; }
+@container (max-height: 470px) {
+  #hud .tricklog.show-mobile:has(#tribute-log:not([hidden])) { width: min(94cqw,248px); }
+  #hud #tribute-log .tribute-pair { display: flex; gap: .5em; }
+  #hud #tribute-log span + span::before { content: '→'; margin-right: .5em; }
+  #hud .tricklog .tricklog-inner { padding: 3px 6px; }
+}
+#hud #return-details {
   position: absolute; top: 45%; left: 50%; transform: translate(-50%,-50%);
   max-width: 48cqw; text-align: center; padding: .42em 1em;
   font: 600 clamp(13px,2.2cqh,21px)/1.5 "Microsoft YaHei","PingFang SC",sans-serif;
@@ -368,6 +400,19 @@ button[aria-pressed="true"] .sound-on, button[aria-pressed="false"] .sound-off {
   #hud #hud-settings { grid-template-columns: 1fr; width: min(94cqw,390px); gap: 8px 0; }
   #hud-settings header { position: sticky; top: 0; background: #0d2d35; z-index: 1; }
 }
+
+/* 移动端的恢复操作留在设置里，避免遮挡牌面和出牌区。 */
+#hud-settings .mobile-recovery {
+  grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+  border-top: 1px solid #d2c19240; padding-top: 6px; gap: 4px 10px;
+  color: #bad3ca; font: 13px/1.35 "Microsoft YaHei", sans-serif;
+}
+#hud-settings .mobile-recovery > div { display: flex; align-items: center; gap: 9px; }
+#hud #hud-settings .mobile-recovery button {
+  min-height: 42px; padding: 0 12px; white-space: nowrap; font-size: 14px;
+  border: 1px solid #ba995d99; color: #ffdfa5; background: #204b4b; box-shadow: none;
+}
+#hud-settings .mobile-recovery button[hidden] { display: none; }
 
 /* 横握时为对家的角色留出中央位置。房间号、当前牌权与双方级数放在同一侧。 */
 #hud .top-status, #hud .top-actions { display: contents; }

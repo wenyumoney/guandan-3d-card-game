@@ -485,3 +485,159 @@ test('微信首包慢于 6.5 秒时保留原媒体请求，不抢先中断改下
   expect(media).toBeGreaterThan(0)
   expect(alternate).toBe(0)
 })
+
+test('微信原生播放器时间在走但音量锁为零时切换到单一有信号的通道', async ({page}) => {
+  await page.addInitScript(() => {
+    localStorage.setItem('guandan.prefs', JSON.stringify({fxVolume:0, rainVolume:0}))
+    const start = HTMLMediaElement.prototype.play
+    HTMLMediaElement.prototype.play = function () {
+      if (this.id === 'table-bgm') {
+        this.volume = 0
+        Object.defineProperty(this, 'volume', { get: () => 0, set: () => {} })
+      }
+      return start.call(this)
+    }
+  })
+  const voices = await monitorBackup(page)
+  await page.goto('/')
+  await page.locator('.menu-start').tap()
+  await expect.poll(voices).toBe(1)
+  await expect(player(page)).toHaveCount(0)
+  await expect(page.locator('#btn-retry-music')).toHaveAttribute('data-state', 'backup')
+  await page.locator('#btn-mute').tap()
+  await expect.poll(voices).toBe(0)
+})
+
+test('微信 WAV 解码一直挂起时，真实出牌音效仍有信号', async ({ page }) => {
+  await page.addInitScript(() => {
+    localStorage.setItem('guandan.prefs', JSON.stringify({musicVolume:0, fxVolume:.85, rainVolume:0}))
+    const decode = AudioContext.prototype.decodeAudioData
+    AudioContext.prototype.decodeAudioData = function (bytes, ...callbacks) {
+      if (new DataView(bytes).getUint32(0) === 0x52494646) return new Promise<AudioBuffer>(() => {})
+      return decode.call(this,bytes,...callbacks)
+    }
+  })
+  const voices = await monitorBackup(page)
+  await page.goto('/')
+  await page.evaluate(async () => {
+    const url = '/src/audio/audio.ts'
+    const audio = (await import(url)).createAudio()
+    audio.setMusicVolume(0)
+    audio.unlock()
+    Object.assign(window, { testFx: audio })
+  })
+  type Probe = {testFx: {getMix():{bank:string}; play():void; land(seat:number,count:number):void}}
+  await expect.poll(() => page.evaluate(() => (window as unknown as Probe).testFx.getMix().bank)).toBe('ready')
+  await page.evaluate(() => {
+    const { testFx } = window as unknown as Probe
+    testFx.play()
+    testFx.land(0,3)
+  })
+  await expect.poll(voices, { intervals: [20,40] }).toBe(1)
+  await expect(player(page)).toHaveCount(0)
+})
+
+test('安卓内置浏览器缺少微信标记，媒体接线失败时仍能独立播放音乐', async ({ page }) => {
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, 'userAgent', {value:navigator.userAgent.replace(/MicroMessenger.+/,'')})
+    AudioContext.prototype.createMediaElementSource = () => { throw Error('媒体接线失败') }
+  })
+  await page.goto('/')
+  await page.locator('.menu-start').tap()
+  await playing(page)
+  await expect(player(page)).toHaveJSProperty('currentSrc', new URL('/audio/misty-bridge-mobile.mp3', page.url()).href)
+})
+
+test('恢复声音重建冻结的混音器，绕过受阻的音乐和音效地址且不叠音', async ({ page }) => {
+  const voices = await monitorBackup(page)
+  const requests: string[] = []
+  page.on('request', request => {
+    if (request.url().includes('/compat/')) requests.push(new URL(request.url()).pathname)
+  })
+  await page.route('/audio/*', route => route.abort())
+  await page.addInitScript(() => {
+    const original = AudioNode.prototype.connect
+    let frozen: BaseAudioContext | undefined
+    AudioNode.prototype.connect = new Proxy(original, {
+      apply(fn, node: AudioNode, args) {
+        if (args[0] === node.context.destination) {
+          frozen ??= node.context
+          if (frozen === node.context) return args[0]
+        }
+        return Reflect.apply(fn, node, args)
+      },
+    })
+    Object.assign(window, { firstState: () => frozen?.state })
+  })
+  await page.goto('/')
+  type Probe = {audioProbe: import('../src/audio/audio').AudioApi; firstState():AudioContextState }
+  await page.evaluate(async () => {
+    const url = '/src/audio/audio.ts'
+    const audioProbe = (await import(url)).createAudio()
+    Object.assign(window, { audioProbe })
+    audioProbe.unlock()
+    audioProbe.selectMusicOutput('decoded')
+    audioProbe.startBgm()
+  })
+  const mix = () => page.evaluate(() => (window as unknown as Probe).audioProbe.getMix())
+  await expect.poll(async () => (await mix()).bank).toBe('error')
+  expect(requests).toEqual([])
+  expect(await voices()).toBe(0)
+  await page.evaluate(() => (window as unknown as Probe).audioProbe.recoverSound!())
+  await expect.poll(() => page.evaluate(() => (window as unknown as Probe).firstState())).toBe('closed')
+  await expect.poll(async () => (await mix()).bank).toBe('ready')
+  await expect.poll(async () => (await mix()).lastCue).toBe('jade')
+  await expect.poll(voices).toBe(1)
+  await expect.poll(() => requests.slice().sort()).toEqual(['/compat/misty-bridge-mobile.bin','/compat/teahouse-foley.bin'])
+  await page.evaluate(() => (window as unknown as Probe).audioProbe.setFxVolume(0))
+  await expect.poll(voices).toBe(1)
+  await page.evaluate(() => (window as unknown as Probe).audioProbe.setMusicVolume(0))
+  await expect.poll(voices).toBe(0)
+  await page.evaluate(() => {
+    const { audioProbe } = window as unknown as Probe
+    audioProbe.setFxVolume(.9)
+    audioProbe.land(0,3)
+  })
+  await expect.poll(voices, {intervals:[20,40]}).toBe(1)
+  await page.evaluate(() => (window as unknown as Probe).audioProbe.setMuted(true))
+  await expect.poll(voices).toBe(0)
+  expect(requests).toHaveLength(2)
+})
+
+test('微信点恢复声音立即绕过卡住的原件，先听到独立试音再听到音乐', async ({ page }) => {
+  const voices = await monitorBackup(page)
+  let releaseOriginal!: () => void, releaseMusic!: () => void
+  const hold = new Promise<void>(resolve => { releaseOriginal = resolve })
+  const music = new Promise<void>(resolve => { releaseMusic = resolve })
+  const originals: string[] = []
+  await page.route('/audio/*', async route => {
+    originals.push(new URL(route.request().url()).pathname)
+    await hold
+    await route.abort().catch(() => {})
+  })
+  await page.route('/compat/misty-bridge-mobile.bin', async route => {
+    await music
+    await route.continue().catch(() => {})
+  })
+  try {
+    await page.goto('/')
+    await page.locator('.menu-start').tap()
+    await page.locator('#btn-settings').tap()
+    await expect.poll(() => originals.slice().sort()).toEqual(['/audio/misty-bridge-mobile.mp3','/audio/teahouse-foley.wav'])
+    await page.locator('#btn-recover-sound').tap()
+    await expect.poll(voices, {intervals:[15,25],timeout:3500}).toBe(1)
+    await expect.poll(voices).toBe(0)
+    expect(originals).toHaveLength(2)
+    releaseMusic()
+    await expect(page.locator('#btn-retry-music')).toHaveAttribute('data-state','backup')
+    await expect.poll(voices).toBe(1)
+    await expect(player(page)).toHaveCount(0)
+    expect(await page.evaluate(() => JSON.parse(localStorage.getItem('guandan.prefs') || '{}').wechatMusicBackup)).toBeUndefined()
+    releaseOriginal()
+    await page.locator('#set-music').fill('0')
+    await expect.poll(voices).toBe(0)
+  } finally {
+    releaseOriginal()
+    releaseMusic()
+  }
+})

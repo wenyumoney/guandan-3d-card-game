@@ -46,8 +46,15 @@ export interface ReturnWindow {
   to?: Seat
   choices?: string[]
   submitted?: boolean
+  received?: Pick<CardExport, 'suit' | 'rank'>
 }
-export interface RoundDeal {
+
+// 仅在交换结束后公开。保留旧版 tribute 的前半进贡、后半还贡顺序。
+export type PublicTribute = {
+  tribute?: Array<{ from: Seat; to: Seat; card: Pick<CardExport, 'suit' | 'rank'> }>
+  tributeInfo?: { firstSeat: Seat; double: boolean; kang: boolean; automatic: Seat[] }
+}
+export interface RoundDeal extends PublicTribute {
   seed: number
   openingNotice?: string
   level: NormalRank
@@ -57,7 +64,6 @@ export interface RoundDeal {
   localSeat: Seat
   seatPlayers: (SeatPlayer | null)[]
   manualReturn?: boolean
-  tribute?: Array<{ from: Seat; to: Seat; card: Pick<CardExport, 'suit' | 'rank'> }>
 }
 
 // ── Server → Client ──
@@ -75,7 +81,7 @@ export type ServerMessage =
   | { type: 'error'; message: string }
   | { type: 'pong' }
   | { type: 'player_disconnected'; playerId: string; seat: Seat; name: string }
-  | { type: 'game_sync'; manualReturn?: boolean; returnWindow?: ReturnWindow; playerId: string; roomCode: string; settling?: boolean; settlement?: { previous: NormalRank; match: MatchState }; localSeat: Seat; level: NormalRank; matchLevels: [NormalRank, NormalRank]; banker: 0 | 1; hand: CardExport[]; seatPlayers: (SeatPlayer | null)[]; currentTurn: Seat; turnId?: string; table: Combo | null; handCounts: number[]; finished: Seat[]; trickPlays: TrickPlayExport[]; trickPasses?: TrickPassExport[] }
+  | (PublicTribute & { type: 'game_sync'; manualReturn?: boolean; returnWindow?: ReturnWindow; playerId: string; roomCode: string; settling?: boolean; settlement?: { previous: NormalRank; match: MatchState }; localSeat: Seat; level: NormalRank; matchLevels: [NormalRank, NormalRank]; banker: 0 | 1; hand: CardExport[]; seatPlayers: (SeatPlayer | null)[]; currentTurn: Seat; turnId?: string; table: Combo | null; handCounts: number[]; finished: Seat[]; trickPlays: TrickPlayExport[]; trickPasses?: TrickPassExport[] })
 
 // ── Card 的序列化形式（Card.id 包含所有信息，但为清晰仍拆分） ──
 export interface TrickPlayExport {

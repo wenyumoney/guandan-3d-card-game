@@ -10,7 +10,9 @@ type Box = { w: number; h: number; cx: number; cy: number; valid: boolean }
 type Scene = {
   renderer: { calls: number; frame: number }
   handDealing: boolean
-  avatars: { visible: boolean; loaded: boolean }
+  selectedIds: string[]
+  state: { counts: number[] }
+  avatars: { visible: boolean; loaded: boolean; usingStandby: boolean; modelStatus: string }
   layout: { viewport: { w: number; h: number }; hand: Box; avatars: Box[] }
 }
 
@@ -162,4 +164,112 @@ test('微信首个茶宠下载挂起时继续联机发牌，超时后自动换�
   } finally {
     finishFirst()
   }
+})
+
+test('微信两次获取 GLB 都失败时，改由兼容地址读取完整网格并保留联机手牌', async ({page}, info) => {
+  const faults: string[] = []
+  page.on('pageerror', error => faults.push(error.message))
+  let requests = 0
+  let fallback = 0
+  await page.route('**/models/guardians.glb', route => {
+    requests++
+    return route.fulfill({status: 206, headers:{'Content-Range':'bytes 0-7/1679400'}, body:'glTF....'})
+  })
+  // 初次和重新入桌时都拿到截短的 GLB，独立入口必须使用另一种传输机制。
+  await page.route('**/compat/guardians.bin', route => {
+    fallback++
+    expect(route.request().resourceType()).toBe('xhr')
+    return route.continue()
+  })
+  await page.goto('/')
+  await enter(page)
+  await expect.poll(() => fallback).toBe(1)
+  await tableReady(page)
+  const scene = await page.evaluate(() => window.__THREE_GAME_DIAGNOSTICS__!() as Scene)
+  expect(scene.avatars).toMatchObject({loaded:true, visible:true, usingStandby:false, modelStatus:'standard'})
+  expect(scene.layout.avatars.every(box => box.valid)).toBe(true)
+  const [hand, rabbit, owl, cat] = await painted(page)
+  expect(hand).toBeGreaterThan(.25)
+  expect(rabbit).toBeGreaterThan(.065)
+  expect(owl).toBeGreaterThan(.006)
+  expect(cat).toBeGreaterThan(.065)
+  await page.screenshot({path:info.outputPath('recovered-table.png')})
+  expect([requests,fallback]).toEqual([2,1])
+  expect(faults).toEqual([])
+})
+
+test('兼容原件也不完整时留在轻量模型，设置中手动重载不破坏选牌', async ({page}) => {
+  const read = () => page.evaluate(() => window.__THREE_GAME_DIAGNOSTICS__!() as Scene)
+  const retry = page.locator('#btn-retry-model')
+  let release!: () => void
+  const gate = new Promise<void>(done => { release = done })
+  let count = 0
+  await page.route('**/models/guardians.glb', route => route.abort())
+  await page.route('**/compat/guardians.bin', async route => {
+    count++
+    if (count === 1) {
+      return route.fulfill({status:200, body:Buffer.from('glTF\x02\x00\x00\x00\x48\xa0\x19\x00abcdefgh','latin1')})
+    }
+    const data = await (await route.fetch()).body()
+    await gate
+    await route.fulfill({status:206, body:data, headers:{'Content-Range': 'bytes 0-'+(data.length-1)+'/'+data.length}})
+  })
+  try {
+    await page.goto('/')
+    await page.evaluate(() => window.__THREE_GAME_TEST_HOOKS__!.seed(5))
+    await page.locator('.menu-start').tap()
+    await expect.poll(() => count).toBe(1)
+    await expect.poll(async () => (await read()).avatars.modelStatus).toBe('standby')
+    await expect(page.locator('#btn-hint')).toBeEnabled()
+    await page.locator('#btn-hint').tap()
+    const before = await read()
+    expect(before.selectedIds.length).toBeGreaterThan(0)
+    expect(before.avatars.usingStandby).toBe(true)
+    await page.locator('#btn-settings').tap()
+    const status = page.locator('#mobile-model-state')
+    await expect(status).toHaveText('临时模型')
+    await expect(retry).toBeEnabled()
+    await retry.tap()
+    await expect.poll(() => count).toBe(2)
+    await expect(retry).toBeDisabled()
+    await expect(status).toHaveText('载入角色中')
+    expect((await read()).avatars.modelStatus).toBe('loading')
+    // 网络和前台事件可能紧挨着发生，必须与按钮重试共用同一请求。
+    await page.evaluate(() => {
+      window.dispatchEvent(new Event('online'))
+      document.dispatchEvent(new Event('visibilitychange'))
+    })
+    release()
+    await tableReady(page)
+    await expect(retry).toBeHidden()
+    await expect(status).toHaveText('标准模型')
+    expect(count).toBe(2)
+    expect((await read()).selectedIds).toEqual(before.selectedIds)
+    await page.locator('#btn-settings-close').tap()
+    await page.locator('#btn-play').tap()
+    await expect.poll(async () => (await read()).state.counts[0]).toBe(27-before.selectedIds.length)
+  } finally { release() }
+})
+
+test('手机停留在封面时也能自动恢复，随后的鉴赏和回桌继续使用正式网格', async ({page}) => {
+  let ordinary = 0, compatible = 0
+  await page.route('**/models/guardians.glb', route => {
+    ordinary++
+    return route.abort()
+  })
+  await page.route('**/compat/guardians.bin', route => {
+    compatible++
+    return route.continue()
+  })
+  await page.goto('/')
+  const state = () => page.evaluate(() => (window.__THREE_GAME_DIAGNOSTICS__!() as Scene).avatars.modelStatus)
+  await expect(page.locator('#menu.live')).toBeVisible()
+  expect(await state()).toBe('standard')
+  await page.locator('.menu-gallery-btn').tap()
+  await expect.poll(state).toBe('detail')
+  await page.locator('.gallery-close').tap()
+  await enter(page)
+  await tableReady(page)
+  expect(await state()).toBe('standard')
+  expect([ordinary,compatible]).toEqual([2,1])
 })

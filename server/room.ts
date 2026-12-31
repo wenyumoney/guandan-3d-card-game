@@ -12,7 +12,7 @@ import { mulberry32, type RandomIndex } from '../src/core/rng'
 import type { Combo } from '../src/core/combos'
 import type { Card, NormalRank } from '../src/core/cards'
 import { decideAction, type AIContext } from '../src/ai/ai'
-import type { PlayerInfo, PlayerAction, ServerMessage, TrickPlayExport, TrickPassExport } from '../src/net/protocol'
+import type { PublicTribute, PlayerInfo, PlayerAction, ServerMessage, TrickPlayExport, TrickPassExport } from '../src/net/protocol'
 export { biggestPayer } from '../src/core/scoring'
 
 // ── 简易 ID 生成 ──
@@ -63,6 +63,19 @@ export class GameCoordinator {
   // 每副牌新建协调器。只记录公开打出的牌，不随当前一墩的重连记录清空。
   private readonly playedCards: Card[] = []
   returns?: PendingReturns
+  publicTribute?: PublicTribute
+
+  recordTribute({ tribute, firstSeat }: DealNotice, manual: Seat[] = []): void {
+    if (!tribute) return
+    const { double, kang, transfers, returns } = tribute
+    const automatic = returns.map(t => t.from).filter(s => !manual.includes(s))
+    this.publicTribute = {
+      tributeInfo: { firstSeat, double, kang, automatic },
+      tribute: kang ? undefined : [...transfers, ...returns].map(({ from, to, card }) =>
+        ({ from, to, card: { suit: card.suit, rank: card.rank } })),
+    }
+  }
+
   get phase() { return this.returns ? 'tribute_return' : 'play' }
   /** 座位→玩家id映射（null=AI） */
   seatPlayers: (string | null)[]
@@ -90,7 +103,7 @@ export class GameCoordinator {
     return {
       round: this.round, match: this.match, previousWinningLevel: this.previousWinningLevel,
       lastFinished: this.lastFinished, trickPlays: this.trickPlays, trickPasses: this.trickPasses,
-      playedCards: this.playedCards,
+      playedCards: this.playedCards, publicTribute: this.publicTribute,
       returns: this.returns?.snapshot(), rng: this.aiRng.state(),
     }
   }
@@ -114,6 +127,7 @@ export class GameCoordinator {
     coord.playedCards.push(...playedCards)
     coord.aiRng = mulberry32(rng)
     if (saved.returns) coord.returns = PendingReturns.restore(saved.returns, round.hands, round.level)
+    else coord.publicTribute = saved.publicTribute
     return coord
   }
 
@@ -556,6 +570,7 @@ export class RoomManager {
       }
     }
 
+    coord.recordTribute(prepared)
     this.save(room)
     return {
       ok: true, startMessages: this.dealMessages(room, coord, prepared),
@@ -572,11 +587,6 @@ export class RoomManager {
       name: pid ? (room.players.get(pid)?.name ?? '未知') : `AI-${['南', '东', '北', '西'][seat]}`,
       cardCount: hands[seat].length,
     }))
-    // 正式开局才公开进还贡。展示只需花色和点数，不发送实体牌号或预选还牌。
-    const tribute = !coord.returns && prepared.tribute?.returns.length
-      ? [...prepared.tribute.transfers, ...prepared.tribute.returns].map(({ from, to, card }) =>
-        ({ from, to, card: { suit: card.suit, rank: card.rank } }))
-      : undefined
     const startMessages: NonNullable<GameStartResult['startMessages']> = []
     for (const [pid, conn] of room.players) {
       const seat = conn.seat
@@ -585,7 +595,7 @@ export class RoomManager {
       startMessages.push({
         playerId: pid, seed: 0, level, matchLevels: match.levels, banker: match.banker,
         hand: hands[seat].slice(), localSeat: seat, seatPlayers: participants,
-        manualReturn: conn.manualReturn ?? false, tribute,
+        manualReturn: conn.manualReturn ?? false, ...coord.publicTribute,
         openingNotice: coord.returns ? undefined : openingNotice(prepared, seat),
       })
     }
@@ -595,8 +605,9 @@ export class RoomManager {
   private finishReturns(room: Room, coord: GameCoordinator): void {
     const pending = coord.returns
     if (!pending || room.coordinator !== coord || this.rooms.get(room.code) !== room) return
-    pending.finish()
+    const manual = pending.finish()
     coord.returns = undefined
+    coord.recordTribute(pending.deal, manual)
     this.save(room)
     this.publishRound(room, this.dealMessages(room, coord, pending.deal))
   }
@@ -757,7 +768,7 @@ export class RoomManager {
         if (openingSockets.has(p.ws) && p.ws?.readyState === WebSocket.OPEN) p.ws.send(msg)
       }
       if (coord.isAi(round.current)) this.scheduleAiTurn(code, round.current)
-    }, 1200)
+    }, coord.publicTribute ? 3600 : 1200)
   }
 
   // ── 下一局 ──
@@ -816,6 +827,7 @@ export class RoomManager {
       localSeat: seat,
       manualReturn: p.manualReturn ?? false,
       returnWindow: coord.returns?.forPlayer(seat, playerId),
+      ...coord.publicTribute,
       level: coord.level,
       matchLevels: coord.match.levels,
       banker: coord.match.banker,

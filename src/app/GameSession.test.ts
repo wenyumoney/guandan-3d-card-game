@@ -10,6 +10,40 @@ describe('单机还贡', () => {
     vi.unstubAllGlobals()
   })
 
+  it.each([
+    { seed: 1, order: [1,2,3,0], title: '单贡', lead: '你先出', paid: ['♦5'], returned: ['♦2'] },
+    { seed: 1, order: [1,3,0,2], title: '双贡', lead: '你先出', paid: ['大王','♦5'], returned: ['♠2','♦2'] },
+    { seed: 3, order: [1,2,3,0], title: '单贡 · 抗贡', lead: '下家先出', paid: [], returned: [] },
+    { seed: 2, order: [1,3,0,2], title: '双贡 · 抗贡', lead: '下家先出', paid: [], returned: [] },
+  ])('单机 $title 首出前有明细，后台略过动画仍恢复牌权', ({ seed, order, title, lead, paid, returned }) => {
+    vi.useFakeTimers()
+    vi.stubGlobal('window', { addEventListener: vi.fn(), setTimeout, setInterval })
+    vi.stubGlobal('document', { hidden: true })
+    const hud = {
+      onPlay: vi.fn(), onPass: vi.fn(), onHint: vi.fn(), onSort: vi.fn(), onClear: vi.fn(), onDifficulty: vi.fn(),
+      setActiveDifficulty: vi.fn(), setLevels: vi.fn(), setCounts: vi.fn(), setTurn: vi.fn(), setControls: vi.fn(),
+      setTrickLog: vi.fn(), setTribute: vi.fn(), closeTribute: vi.fn(), hideBanner: vi.fn(),
+    }
+    const hand = { onSelectionChange: vi.fn(), setHand: vi.fn(), finishDeal: vi.fn(), setPlayable: vi.fn(), getSelected: () => [] }
+    const table = { clearAllPlays: vi.fn(), dealFlourish: vi.fn(), tributeFly: vi.fn() }
+    const session = new GameSession({ seed, hud, hand, table, audio: { deal: vi.fn() } } as unknown as SessionDeps)
+    Object.assign(session, { lastFinished: order, match: { levels: ['2','5'], banker: 1, aFails: [0,0], winner: null } })
+    session.start()
+    const summary = hud.setTribute.mock.lastCall![0]
+    expect(summary).toMatchObject({ title, lead })
+    expect(summary.pairs).toHaveLength(paid.length)
+    for (const [i, card] of paid.entries()) {
+      expect(summary.pairs[i]).toMatchObject({ paid: card, returned: returned[i], automatic: true })
+    }
+    vi.advanceTimersByTime(3599)
+    expect(hud.closeTribute).not.toHaveBeenCalled()
+    expect(hud.setControls).toHaveBeenLastCalledWith({ canPlay: false, canHint: false, canPass: false })
+    vi.advanceTimersByTime(1)
+    expect(hud.closeTribute).toHaveBeenCalledOnce()
+    expect(table.tributeFly).not.toHaveBeenCalled()
+    expect(hud.setTurn).toHaveBeenLastCalledWith(paid.length ? '轮到你' : '下家 思考中')
+  })
+
   it('只能选原手牌中的合法牌，确认还贡后再从进贡者开始出牌', () => {
     vi.useFakeTimers()
     vi.stubGlobal('window', { addEventListener: vi.fn(), setTimeout, setInterval })
@@ -25,7 +59,7 @@ describe('单机还贡', () => {
       onPlay: (cb: typeof play) => { play = cb },
       onPass: vi.fn(), onHint: vi.fn(), onSort: vi.fn(), onClear: vi.fn(), onDifficulty: vi.fn(),
       setCounts: vi.fn(), setLevels: vi.fn(), setActiveDifficulty: vi.fn(), setTurn: vi.fn(),
-      setTrickLog: vi.fn(), hideBanner: vi.fn(), message: vi.fn(), setControls: vi.fn(),
+      setTrickLog: vi.fn(), setTribute: vi.fn(), closeTribute: vi.fn(), hideBanner: vi.fn(), message: vi.fn(), setControls: vi.fn(),
     }
     const deps = {
       hud, hand, seed: 5, level: '3', audio: { play: vi.fn(), deal: vi.fn(), transfer: vi.fn(), land: vi.fn(), select: vi.fn() },

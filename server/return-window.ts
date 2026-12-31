@@ -12,6 +12,7 @@ interface Offer {
   transfer: TributeTransfer
   choices: Card[]
   selected?: Card
+  automatic?: boolean
 }
 
 /** 一副最多两名手选者，各自的选择保密，全部确认或到时后才一次性交换。 */
@@ -45,7 +46,7 @@ export class PendingReturns {
     return {
       id: this.id, left: this.remainingMs, tribute, firstSeat, turnedCard,
       offers: [...this.offers].map(([seat, offer]) => ({
-        seat, playerId: offer.playerId, selected: offer.selected?.id,
+        seat, playerId: offer.playerId, selected: offer.selected?.id, automatic: offer.automatic,
       })),
     }
   }
@@ -54,14 +55,14 @@ export class PendingReturns {
     // 存档的手牌已撤销自动还牌，不能在构造函数里再移动一次。
     const pending = new PendingReturns({ ...data, hands }, level, () => undefined, data.id)
     pending.left = data.left
-    for (const { seat, playerId, selected } of data.offers) {
+    for (const { seat, playerId, selected, automatic } of data.offers) {
       const transfer = data.tribute?.returns.find(t => t.from === seat)
       const received = data.tribute?.transfers.find(t => t.to === seat)
       if (!transfer || !received) throw Error('还贡存档不完整')
       const choices = returnChoices(hands[seat].filter(c => c.id !== received.card.id), level)
       const card = choices.find(c => c.id === selected)
       if (selected && !card) throw Error('已确认还贡牌不匹配')
-      pending.offers.set(seat, { playerId, transfer, choices, selected: card })
+      pending.offers.set(seat, { playerId, transfer, choices, selected: card, automatic })
     }
     return pending
   }
@@ -100,6 +101,8 @@ export class PendingReturns {
     const state: ReturnWindow = { offerId: this.id, remainingMs: this.remainingMs }
     const offer = this.offers.get(seat)
     if (offer?.playerId === playerId) {
+      const received = this.deal.tribute!.transfers.find(t => t.to === seat)!.card
+      state.received = { suit: received.suit, rank: received.rank }
       state.to = offer.transfer.to
       state.choices = offer.choices.map(c => c.id)
       state.submitted = !!offer.selected
@@ -122,14 +125,22 @@ export class PendingReturns {
   /** 主动离桌或保座过期，未确认的选择改为默认值。新入座者不能更改。 */
   withdraw(seat: Seat, playerId: string): void {
     const offer = this.offers.get(seat)
-    if (offer?.playerId === playerId) offer.selected ??= offer.transfer.card
+    if (offer?.playerId === playerId && !offer.selected) {
+      offer.selected = offer.transfer.card
+      offer.automatic = true
+    }
   }
 
-  finish(): void {
+  finish(): Seat[] {
     this.pause()
-    for (const { transfer, selected } of this.offers.values()) {
-      if (selected) transfer.card = selected
+    const manual: Seat[] = []
+    for (const { transfer, selected, automatic } of this.offers.values()) {
+      if (selected && !automatic) {
+        transfer.card = selected
+        manual.push(transfer.from)
+      }
       moveCard(this.deal.hands, transfer.from, transfer.to, transfer.card)
     }
+    return manual
   }
 }

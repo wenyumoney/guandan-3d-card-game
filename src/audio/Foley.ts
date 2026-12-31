@@ -1,4 +1,4 @@
-import { readAudio } from './readAudio'
+import { compatibleAudio, readAudio } from './readAudio'
 import type { HandGesture } from '../render/HandView'
 import { CueStream } from './CueStream'
 import { CUES, RATE, type Cue } from './cues'
@@ -38,8 +38,10 @@ export class Foley {
   private enabled = false
   private bus: GainNode
   private clockStarted: boolean
+  private compatibleRetry = false
 
-  constructor(private ctx: AudioContext, master: GainNode, private readonly loadPriority: 'low' | 'high' = 'high') {
+  constructor(private ctx: AudioContext, master: GainNode, private readonly mobile = false,
+    private readonly recovery = false, private bypassFetch = false) {
     this.clockStarted = ctx.state === 'running'
     // 来电、设备切换等可以在前台冻结音频时钟，页面本身仍会收到牌局消息。
     ctx.addEventListener('statechange', () => {
@@ -58,7 +60,7 @@ export class Foley {
     this.bus.connect(master)
     // 近处的牌边保留干声。两侧木墙只返回一次低通反射，短尾音给耳机一点房间的宽度。
     // 声像与反射是可选效果。移动内嵌浏览器缺少这些节点时仍保留干声和总线。
-    if (!ctx.createStereoPanner || !ctx.createDelay || !ctx.createBiquadFilter) return
+    if (this.recovery || !ctx.createStereoPanner || !ctx.createDelay || !ctx.createBiquadFilter) return
     const wall = ctx.createBiquadFilter()
     wall.type = 'lowpass'
     wall.frequency.value = 3950
@@ -137,22 +139,52 @@ export class Foley {
     return !!this.bank || !!this.preview?.has(cue === 'fan' ? 'fanLight' : cue)
   }
 
+  // 音乐原生通道已失效。仅在音效请求也失败时追加一次原件请求，
+  // 不重建上下文、不改变音量，不打断仍在下载或已就绪的音效库。
+  allowCompatibility() {
+    if (!this.enabled || this.recovery || this.status === 'ready' || this.ctx.state === 'closed') return
+    if (this.status === 'error') {
+      this.bypassFetch = true
+      this.load()
+    } else this.compatibleRetry = true
+  }
+
   private load() {
     this.status = 'loading'
-    const preview = new CueStream()
+    let preview = new CueStream()
     const publish = () => {
       this.preview = preview
       if (this.opening || this.queue.length) this.flush()
     }
     // 给本地缓存最多 80ms 送到完整洗牌声。即使收到首包后网络停住，短音也按时可用。
     const timer = setTimeout(publish,80)
-    void readAudio(import.meta.env.BASE_URL + 'audio/teahouse-foley.wav', 12_000,
-      (response, progress) => preview.read(response, () => {
-        progress()
-        if (this.preview || preview.has('fan')) publish()
-      }), { priority: this.loadPriority })
+    const compatibleBank = async () => {
+      this.compatibleRetry = false
+      this.preview = undefined
+      preview = new CueStream()
+      const bytes = await compatibleAudio('teahouse-foley')
+      return preview.read(new Response(bytes), () => {})
+    }
+    const load = this.bypassFetch ? compatibleBank() :
+      readAudio(import.meta.env.BASE_URL + 'audio/teahouse-foley.wav', this.recovery ? 4000 : 12_000,
+        (response, progress) => preview.read(response, () => {
+          progress()
+          if (this.preview || preview.has('fan')) publish()
+        }), { priority: this.mobile ? 'low' : 'high' })
+        .catch(error => {
+          if (!(this.recovery || this.compatibleRetry) || !this.enabled || this.ctx.state === 'closed') throw error
+          return compatibleBank()
+        })
+    this.bypassFetch = false
+    void load
       .then(bytes => {
         clearTimeout(timer)
+        // 手机端的 WAV 解码有时不会返回。CueStream 已核验 PCM16 头、长度
+        // 和采样率，直接按需读取原始片段，避免额外解码整库或等待系统解码器。
+        if (this.mobile) {
+          this.preview = preview
+          return null
+        }
         this.preview = undefined
         return this.ctx.decodeAudioData(bytes)
       })
@@ -214,7 +246,7 @@ export class Foley {
     source.playbackRate.value = compact ? rate * .64 : rate
     const level = this.ctx.createGain()
     level.gain.value = gain
-    const stereo = this.ctx.createStereoPanner?.()
+    const stereo = this.recovery ? undefined : this.ctx.createStereoPanner?.()
     const start = Math.max(this.ctx.currentTime, at)
     source.connect(level)
     if (stereo) {
@@ -285,6 +317,11 @@ export class Foley {
       this.sound('flick3', 2, .23, .94, (.57 - phase) / speed)
     }
     if (phase <= .93) this.sound('square', 0, .25, .83, (.93 - phase) / speed)
+  }
+
+  testSound() {
+    // 仅试音允许等待资源到达。普通牌局动作仍遵守原时限，静音和隐藏都会清空。
+    this.sound('jade', 0, .38, .95, 0, 0, 8)
   }
 
   seated() {

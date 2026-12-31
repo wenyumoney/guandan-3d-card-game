@@ -109,11 +109,13 @@ it.each([false, true])('四人联机双贡、选牌中断线和自主还牌，�
       const { hand, localSeat, returnWindow: offer, seatPlayers } = prompts[seat]
       expect(localSeat).toBe(seat)
       expect(prompts[seat]).not.toHaveProperty('tribute')
+      expect(prompts[seat]).not.toHaveProperty('tributeInfo')
       expect(prompts[seat].openingNotice).toBeUndefined()
       expect(hand).toHaveLength(counts[seat])
       expect(ids(hand)).toEqual([...expected[seat]].sort())
       expect(seatPlayers.map(s => s?.cardCount)).toEqual(counts)
       if (manual[seat]) {
+        expect(offer.received).toEqual(seat === 2 ? { suit: 'JOKER', rank: 'bj' } : { suit: 'D', rank: '5' })
         expect(offer.offerId).toBeTruthy()
         expect(offer.to).toBe(seat === 2 ? 1 : 3)
         expect(offer.choices?.slice().sort()).toEqual(ids(returnChoices(originals[seat], '5')))
@@ -121,6 +123,7 @@ it.each([false, true])('四人联机双贡、选牌中断线和自主还牌，�
       } else {
         expect(offer.choices).toBeUndefined()
         expect(offer.to).toBeUndefined()
+        expect(offer.received).toBeUndefined()
       }
     }
 
@@ -181,6 +184,7 @@ it.each([false, true])('四人联机双贡、选牌中断线和自主还牌，�
     for (const seat of SEATS) {
       expect(deals[seat].localSeat).toBe(seat)
       expect(deals[seat]).toHaveProperty('tribute', publicTribute)
+      expect(deals[seat].tributeInfo).toEqual({ firstSeat: 1, double: true, kang: false, automatic: manualSecond ? [] : [0] })
       expect(deals[seat].openingNotice).toContain('♥10')
       expect(deals[seat].hand).toHaveLength(27)
       expect(ids(deals[seat].hand)).toEqual([...expected[seat]].sort())

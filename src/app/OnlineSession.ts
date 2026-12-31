@@ -1,3 +1,4 @@
+import { describeTribute } from '../ui/Tribute'
 import { TransferQueue } from './TransferQueue'
 // 联机客户端游戏会话：接收服务端状态，发送玩家操作，驱动渲染。
 
@@ -178,19 +179,20 @@ export class OnlineSession {
   }
 
   private clearTribute(): void {
+    this.deps.hud.closeTribute()
     this.returning?.stop()
     this.returning = undefined
     this.transfers.clear()
   }
 
-  private showTransfers(transfers: NonNullable<RoundDeal['tribute']>): void {
+  private showTransfers(transfers: NonNullable<RoundDeal['tribute']>, deal: boolean): void {
     // 双贡分两路飞行，先贡再还。只用结算后公开的花色和点数，不提前得知对手的还牌。
     const half = transfers.length / 2
     const speed = loadPrefs().speed
     transfers.forEach((transfer, i) => {
       const from = this.viewSeat(transfer.from), to = this.viewSeat(transfer.to)
       const card = { ...transfer.card, id: 'tribute-' + i } as Card
-      const wait = (75 + (i % half) * 74 + (i < half ? 0 : 395)) / speed
+      const wait = ((deal ? 300 : 100) + (i % half) * 100 + (i < half ? 0 : 640)) / speed
       this.transfers.schedule(wait, () => presentTransfer(this.deps, from, to, card))
     })
   }
@@ -224,6 +226,11 @@ export class OnlineSession {
       const progress = this.deps.table.dealFlourish()
       this.deps.audio.deal(loadPrefs().speed, progress)
     }
+    const summary = msg.type === 'return_prompt' ? undefined : describeTribute(msg, this.localSeat)
+    // 旧版服务端仍可能在 1.2 秒即发首出通知，应立即显示。
+    const flightMs = msg.type === 'game_start' && msg.tributeInfo && msg.tribute?.length
+      ? Math.min(1750, (deal ? 1580 : 1380) / loadPrefs().speed) : 0
+    this.deps.hud.setTribute(summary, msg.type === 'game_start', flightMs)
     if (msg.type !== 'game_start' && msg.returnWindow) {
       const offer = msg.returnWindow
       const target = offer.to === undefined ? '' : SEAT_NAMES[this.viewSeat(offer.to)]
@@ -234,9 +241,12 @@ export class OnlineSession {
       return
     }
     if (msg.type === 'game_start') {
-      if (msg.tribute?.length) this.showTransfers(msg.tribute)
-      this.deps.hud.setTurn(deal ? '发牌中…' : '还贡完成')
-      this.deps.hud.message(msg.openingNotice ?? `联机对战 · ${this.seatNames[this.localSeat]}`)
+      if (msg.tribute?.length) this.showTransfers(msg.tribute, deal)
+      if (summary) this.deps.hud.setTurn(summary.pairs.length ? '进贡与还贡' : '抗贡')
+      else {
+        this.deps.hud.setTurn(deal ? '发牌中…' : '还贡完成')
+        this.deps.hud.message(msg.openingNotice ?? `联机对战 · ${this.seatNames[this.localSeat]}`)
+      }
     } else if (msg.type === 'game_sync') {
       this.finished = [...msg.finished]
       this.current = msg.settling ? null : msg.currentTurn
@@ -251,7 +261,7 @@ export class OnlineSession {
           }
         }
       }
-      this.deps.hud.message('已恢复联机')
+      this.deps.hud.message(summary ? '已恢复联机 · 点「记录」查看本副贡牌' : '已恢复联机')
       // 结算窗口内掉线也能看名次。恢复快照不再触发落牌、庆祝动作和胜负短乐句。
       if (msg.settling && msg.settlement && msg.finished.length === 4) {
         this.showResult(resultForSeat(msg.finished, this.seatNames, teamOf(this.localSeat),
@@ -302,6 +312,8 @@ export class OnlineSession {
         if (!SEATS.includes(msg.seat)) break // 兼容旧服在结算后发送的 -1
         if (msg.turnId !== undefined && msg.turnId === this.turnId) break
         this.turnId = msg.turnId
+        this.deps.hud.closeTribute()
+        this.transfers.clear()
         this.cancelPass()
         this.pendingAction = false
         this.current = msg.seat

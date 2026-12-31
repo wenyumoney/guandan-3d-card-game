@@ -1,3 +1,4 @@
+import { renderTribute, type TributeDisplay } from './Tribute'
 import { tracks, type MusicTrack } from '../audio/tracks'
 import { displayResult, type RoundResult } from './Result'
 import { soundIcon, adjustIcon, orientIcon } from './icons'
@@ -16,7 +17,9 @@ export interface HudApi {
   setCounts(counts: number[], active: number): void
   setTurn(text: string): void
   message(text: string): void
-  setControls(opts: { canPlay: boolean; canPass: boolean; canHint: boolean; returnHint?: string }): void
+  setControls(opts: { canPlay: boolean; canPass: boolean; canHint: boolean; returnHint?: string; received?: string }): void
+  setTribute(summary?: TributeDisplay, show?: boolean, flightMs?: number): void
+  closeTribute(): void
   setReturnMode?(manual?: boolean): void
   onReturnMode?(cb: (manual: boolean) => void): void
   setActiveDifficulty(d: Difficulty): void
@@ -137,12 +140,15 @@ export function createHud(root: HTMLElement): HudApi {
       </div>
     </div>
     <div class="msg" id="hud-msg" role="status"></div>
-    <div id="return-guide" role="status" hidden></div>
+    <div id="tribute-panel" role="status" hidden></div>
+    <div id="return-details" role="status" hidden>
+      <strong id="return-received"></strong><div id="return-guide"></div>
+    </div>
     <select id="combo-choice" aria-label="选择配牌打法" hidden></select>
     <div class="controls">
       <button id="btn-sort" class="sort" title="循环切换排列：点数→同花顺">理牌</button>
       <button id="btn-clear" class="sort" title="取消选择">重选</button>
-      <button id="btn-log-toggle" class="sort log-toggle" title="出牌记录">记录</button>
+      <button id="btn-log-toggle" class="sort log-toggle" title="本副贡牌和本圈出牌记录">记录</button>
       <button id="btn-hint" disabled>提示</button>
       <button id="btn-pass" disabled>过</button>
       <button id="btn-play" disabled class="primary">出牌</button>
@@ -158,7 +164,7 @@ export function createHud(root: HTMLElement): HudApi {
       <div class="reconnect-sub">重连后将同步手牌和出牌顺序</div>
       <button id="btn-stop-reconnect">离开牌桌</button>
     </div>
-    <div class="tricklog" id="hud-log" style="display:none"><div class="tricklog-inner"></div></div>
+    <div class="tricklog" id="hud-log" style="display:none"><div id="tribute-log" hidden></div><div class="tricklog-inner"></div></div>
     <div class="rotate-hint" id="rotate-hint">请横放手机</div>`
   root.appendChild(hud)
 
@@ -188,11 +194,15 @@ export function createHud(root: HTMLElement): HudApi {
   const bankerEl = $('hud-banker')
   const turnEl = $('hud-turn')
   const msgEl = $('hud-msg')
+  const returnDetails = $('return-details')
+  const receivedEl = $('return-received')
   const returnGuide = $('return-guide')
   const returnMode = $('return-mode')
   const toggleReturn = $<HTMLButtonElement>('btn-return-mode')
   const bannerEl = $<HTMLDivElement>('hud-banner')
   const logEl = $<HTMLDivElement>('hud-log')
+  const tributePanel = $('tribute-panel')
+  const tributeLog = $('tribute-log')
   const logInner = logEl.querySelector('.tricklog-inner') as HTMLDivElement
   const btnPlay = $<HTMLButtonElement>('btn-play')
   const btnPass = $<HTMLButtonElement>('btn-pass')
@@ -277,7 +287,7 @@ export function createHud(root: HTMLElement): HudApi {
     msgEl.animate([{ opacity: 1 }, { opacity: 1, offset: .83 }, { opacity: 0 }], { duration: 2900, fill: 'forwards' })
   }
   btnLogToggle.addEventListener('click', () => {
-    if (!logInner.children.length) { showMessage('本圈暂无出牌'); return }
+    if (!logInner.children.length && tributeLog.hidden) { showMessage('本圈暂无出牌'); return }
     logEl.classList.toggle('show-mobile')
     logInner.scrollTop = logInner.scrollHeight
   })
@@ -367,10 +377,11 @@ export function createHud(root: HTMLElement): HudApi {
     },
     setTurn: (text) => { turnEl.textContent = text },
     message: showMessage,
-    setControls: ({ canPlay, canPass, canHint, returnHint = '' }) => {
+    setControls: ({ canPlay, canPass, canHint, returnHint = '', received = '' }) => {
+      if (receivedEl.textContent !== received) receivedEl.textContent = received
       if (returnGuide.textContent !== returnHint) {
         returnGuide.textContent = returnHint
-        returnGuide.hidden = !returnHint
+        returnDetails.hidden = !returnHint
         btnPlay.textContent = returnHint ? '还贡' : '出牌'
       }
       if (!canPlay) { picker.hidden = true; signature = ''; preference = '' }
@@ -406,8 +417,32 @@ export function createHud(root: HTMLElement): HudApi {
     },
     showBanner: (result, proceed) => displayResult(bannerEl, result, proceed),
     hideBanner: () => bannerEl.classList.remove('show'),
+    setTribute(summary, show = true, flightMs = 0) {
+      tributePanel.getAnimations().forEach(a => a.cancel())
+      logEl.classList.remove('show-mobile')
+      renderTribute(tributeLog, summary)
+      renderTribute(tributePanel, show ? summary : undefined)
+      if (summary && show) {
+        const hint = document.createElement('small')
+        hint.textContent = '点「记录」可回看'
+        tributePanel.append(hint)
+        // 等飞牌经过桌心再显示明细，文字记录始终可查，不依赖动画回调。
+        if (flightMs && !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+          tributePanel.animate([{ opacity: 0 }, { opacity: 1 }],
+            { delay: flightMs, duration: 120, fill: 'backwards' })
+        }
+      }
+      logEl.style.display = summary || logInner.children.length ? 'block' : 'none'
+    },
+    closeTribute() { tributePanel.hidden = true },
     setTrickLog(entries) {
-      if (entries.length === 0) { logEl.classList.remove('show-mobile'); logEl.style.display = 'none'; logInner.innerHTML = ''; return }
+      if (entries.length === 0) {
+        logEl.classList.remove('show-mobile')
+        logEl.style.display = tributeLog.hidden ? 'none' : 'block'
+        logInner.replaceChildren()
+        return
+      }
+      tributePanel.hidden = true
       logEl.style.display = 'block'
       const items = entries.slice(-30) // 最多显示 30 条
       logInner.innerHTML = items

@@ -88,6 +88,29 @@ describe('本机生产入口的大体积美术与拟音文件', () => {
   afterAll(async () => { await new Promise<void>(resolve => server.close(() => resolve())) })
 
   it.each([
+    ['guardians', 'models/guardians.glb'],
+    ['teahouse-foley', 'audio/teahouse-foley.wav'],
+    ['misty-bridge-mobile', 'audio/misty-bridge-mobile.mp3'],
+    ['night-table-mobile', 'audio/night-table-mobile.mp3'],
+  ])('兼容入口 %s 返回完整原件，绕开压缩和媒体缓存', async (key, original) => {
+    const target = url + '/compat/' + key + '.bin?retry=1'
+    const file = await readFile(join(root, original))
+    const res = await fetch(target, { headers: { 'Accept-Encoding': 'br' } })
+    expect(res.status).toBe(200)
+    expect(res.headers.get('content-type')).toBe('application/octet-stream')
+    expect(res.headers.get('content-encoding')).toBeNull()
+    expect(res.headers.get('content-length')).toBe(String(file.length))
+    expect(Buffer.from(await res.arrayBuffer()).equals(file)).toBe(true)
+    const part = await fetch(target, { headers: { Range: 'bytes=0-39' } })
+    expect(part.status).toBe(206)
+    expect(Buffer.from(await part.arrayBuffer()).equals(file.subarray(0,40))).toBe(true)
+  })
+
+  it('未列出的兼容入口不可访问其他资源', async () => {
+    expect((await fetch(url + '/compat/rain.bin')).status).toBe(404)
+  })
+
+  it.each([
     ['models/guardians.glb','model/gltf-binary'],
     ['models/guardians-detail.glb','model/gltf-binary'],
     ['audio/teahouse-foley.wav','audio/wav'],

@@ -1,3 +1,4 @@
+import { describeTribute, face } from '../ui/Tribute'
 import { TransferQueue } from './TransferQueue'
 import { returnGuidance } from './returnGuidance'
 import { resultForSeat } from '../ui/Result'
@@ -25,17 +26,11 @@ import { type AudioApi } from '../audio/audio'
 import { type HudApi } from '../ui/Hud'
 
 const SEAT_NAMES = ['你', '下家', '队友', '上家']
-const SUIT_SYM: Record<string, string> = { S: '♠', H: '♥', C: '♣', D: '♦' }
 
 interface TrickEntry {
   seat: Seat
   text: string
   isLead: boolean // 是否新一墩起手
-}
-
-function cardLabel(c: Card): string {
-  if (c.suit === 'JOKER') return c.rank === 'bj' ? '大王' : '小王'
-  return `${SUIT_SYM[c.suit] ?? ''}${c.rank}`
 }
 
 export interface SessionDeps {
@@ -68,6 +63,7 @@ export class GameSession {
   private lastFinished: Seat[] | null = null // 上一局名次（算进贡用）
   private aiRng: () => number = mulberry32(1) // hard 档确定化随机源（每局重建）
   private phase: 'play' | 'return' = 'play'
+  private tribute: TributeResult | null = null
   private pendingReturn: ReturnType<typeof prepareRound>['pending'] = null
   // 提示循环
   private hintMoves: Move[] = []
@@ -161,6 +157,8 @@ export class GameSession {
     this.aiRng = mulberry32(this.seed * 7 + 1)
     const { hands, firstSeat, turnedCard, tribute: trib, pending } = prepareRound(this.seed, this.roundLevel, this.lastFinished, 0)
     this.pendingReturn = pending
+    this.tribute = trib
+    this.deps.hud.setTribute()
     this.deps.hud.setLevels(this.match.levels[0], this.match.levels[1], this.match.banker)
     this.deps.table.clearAllPlays('round')
 
@@ -172,33 +170,43 @@ export class GameSession {
     this.deps.hud.setCounts(this.round.hands.map((h) => h.length), -1)
     this.deps.hud.setTurn('发牌中…')
 
-    if (turnedCard) this.deps.hud.message(`翻到 ${cardLabel(turnedCard)}，${SEAT_NAMES[firstSeat]}先出`)
-    if (trib?.kang) this.deps.hud.message(`抗贡，${SEAT_NAMES[firstSeat]}先出`)
-    else if (trib) this.animateTribute(trib)
-
-    if (pending) {
-      this.dealTimer = window.setTimeout(() => { this.dealTimer = null; this.enterReturnPhase() }, this.ms(1350))
-    } else {
-      // 本家首出时给第 27 张牌留足飞入时间（正常速度约 1.08 秒）。
-      // 其他座位思考可以与发牌重叠，贡还仍使用原来的观察时间。
-      const waitForHand = firstSeat === 0 && this.deps.hand.isDealing()
-      const delay = trib && !trib.kang ? 1300 : waitForHand ? 1100 : 720
-      this.dealTimer = window.setTimeout(() => { this.dealTimer = null; this.advance() }, this.ms(delay))
+    if (turnedCard) this.deps.hud.message(`翻到 ${face(turnedCard)}，${SEAT_NAMES[firstSeat]}先出`)
+    if (trib) {
+      this.animateTribute(trib)
+      if (pending) {
+        this.dealTimer = window.setTimeout(() => { this.dealTimer = null; this.enterReturnPhase() }, this.ms(1350))
+      } else {
+        this.showTribute(trib)
+      }
+      return
     }
+    const waitForHand = firstSeat === 0 && this.deps.hand.isDealing()
+    this.dealTimer = window.setTimeout(() => { this.dealTimer = null; this.advance() }, this.ms(waitForHand ? 1100 : 720))
   }
 
   // ── 进贡还贡 ──────────────────────────────────────────────────────────
   private animateTribute(trib: TributeResult): void {
-    let d = 0
-    const fly = (t: TributeTransfer, tag: string): void => {
-      this.transfers.schedule(this.ms(450 + d * 260), () => {
-        presentTransfer(this.deps, t.from, t.to, t.card)
-        this.deps.hud.message(`${SEAT_NAMES[t.from]} ${tag} ${cardLabel(t.card)} → ${SEAT_NAMES[t.to]}`)
-      })
-      d++
+    const fly = (t: TributeTransfer, delay: number): void => {
+      this.transfers.schedule(this.ms(delay), () => presentTransfer(this.deps, t.from, t.to, t.card))
     }
-    for (const t of trib.transfers) fly(t, '进贡')
-    for (const r of trib.returns) if (r.from !== 0) fly(r, '还贡')
+    trib.transfers.forEach((t, i) => fly(t, 300 + i * 100))
+    trib.returns.forEach((t, i) => { if (t.from !== 0) fly(t, 940 + i * 100) })
+  }
+
+  private showTribute(trib: TributeResult, afterChoice = false): void {
+    const { transfers, returns, double, kang } = trib
+    const automatic = returns.map(t => t.from).filter(s => s !== 0)
+    this.deps.hud.setTurn(kang ? '抗贡' : '进贡与还贡')
+    this.deps.hud.setTribute(describeTribute({
+      tribute: [...transfers, ...returns],
+      tributeInfo: { firstSeat: this.round.current, double, kang, automatic },
+    }, 0), true, kang ? 0 : Math.min(1750, this.ms(afterChoice ? 570 : 1580)))
+    // 速率只影响表演。切后台取消飞牌时仍能看到结果，且能按时启动牌局。
+    this.dealTimer = window.setTimeout(() => {
+      this.dealTimer = null
+      this.deps.hud.closeTribute()
+      this.advance()
+    }, afterChoice ? 2600 : 3600)
   }
 
   private enterReturnPhase(): void {
@@ -213,7 +221,7 @@ export class GameSession {
   }
 
   private confirmReturn(): void {
-    if (!this.pendingReturn) return
+    if (!this.pendingReturn || !this.tribute) return
     const { to, choices } = this.pendingReturn
     const sel = this.deps.hand.getSelected()
     if (sel.length !== 1) { this.deps.hud.message('还贡请只选一张牌'); return }
@@ -226,10 +234,12 @@ export class GameSession {
     presentTransfer(this.deps, 0, to, card)
     this.pendingReturn = null
     this.phase = 'play'
+    this.tribute.returns.find(t => t.from === 0)!.card = card
+    this.deps.hud.setControls({ canPlay: false, canPass: false, canHint: false })
+    this.deps.hud.setCounts(this.round.hands.map(h => h.length), -1)
+    this.showTribute(this.tribute, true)
     this.deps.hand.clearSelection()
     this.deps.hand.setHand(this.round.hands[0], this.roundLevel)
-    this.deps.hud.message(`已还贡 ${cardLabel(card)}`)
-    this.advance()
   }
 
   // ── 出牌循环 ──────────────────────────────────────────────────────────
@@ -412,7 +422,9 @@ export class GameSession {
       const { to, choices } = this.pendingReturn
       const ok = sel.length === 1 && choices.some((c) => c.id === sel[0].id)
       const returnHint = returnGuidance(choices, this.roundLevel, SEAT_NAMES[to], sel.length)
-      this.deps.hud.setControls({ canPlay: ok, canPass: false, canHint: false, returnHint })
+      const incoming = this.tribute?.transfers.find(t => t.to === 0)
+      const received = incoming ? SEAT_NAMES[incoming.from] + '进贡给你 ' + face(incoming.card) : ''
+      this.deps.hud.setControls({ canPlay: ok, canPass: false, canHint: false, returnHint, received })
       return
     }
     if (this.round.over || this.round.current !== 0) return

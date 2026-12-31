@@ -4,6 +4,7 @@ import type { ClientTransport } from '../net/ClientTransport'
 import type { ReturnWindow } from '../net/protocol'
 import type { HandView } from '../render/HandView'
 import type { HudApi } from '../ui/Hud'
+import { face } from '../ui/Tribute'
 import { returnGuidance } from './returnGuidance'
 
 /** 本地只显示倒计时和选择，不自行移牌。由服务端确认并同时公开双贡的结果。 */
@@ -59,7 +60,8 @@ export class OnlineReturn {
     else if (this.submitted) returnHint = '已还贡，等待其他玩家'
     else if (this.pending) returnHint = '正在提交还贡'
     else if (this.choosing) returnHint = returnGuidance(this.legal, this.level, this.target, this.hand.getSelected().length)
-    this.hud.setControls({ canPlay: this.choosing && !!this.selection(), canPass: false, canHint: false, returnHint })
+    const received = this.offer.received && this.target ? this.target + '进贡给你 ' + face(this.offer.received) : ''
+    this.hud.setControls({ canPlay: this.choosing && !!this.selection(), canPass: false, canHint: false, returnHint, received })
   }
 
   submit() {

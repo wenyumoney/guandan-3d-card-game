@@ -1,6 +1,7 @@
 import { defineConfig, type Plugin } from 'vite'
 import { WebSocketServer } from 'ws'
 import { attachGameServer } from './server/socket'
+import { serveMobileAsset } from './server/prod'
 
 // 开发环境独立 WS 端口，与生产同端口入口使用相同的协议处理程序。
 function wsServerPlugin(): Plugin {
@@ -8,6 +9,12 @@ function wsServerPlugin(): Plugin {
   return {
     name: 'ws-server',
     configureServer(server) {
+      // 开发与生产入口共用同一组兼容地址，不经过 SPA 的首页回退。
+      server.middlewares.use((req, res, next) => {
+        const response = serveMobileAsset(req, res, server.config.publicDir)
+        if (response) void response.catch(next)
+        else next()
+      })
       // Vite 重启时先创建新配置、再关闭旧服务。等新 HTTP 端口开始监听后再占用 8787。
       const http = server.httpServer
       http?.once('listening', () => {

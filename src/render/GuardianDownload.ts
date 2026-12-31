@@ -2,14 +2,15 @@ const STALL_MS = 7000
 const DOWNLOAD_MS = 45000
 const MAX_MODEL_BYTES = 12 * 1024 * 1024
 
-/** 只接收完整的 GLB。部分响应或长时间没有数据时，把控制权交还给调用方。 */
-export async function fetchGuardian(url: string, controller: AbortController, retry: boolean): Promise<ArrayBuffer> {
+/** 传输停滞或文件不完整时，不能将部分网格交给解析器。 */
+async function download(controller: AbortController,
+  transfer: (progress: () => void) => Promise<ArrayBuffer>, stallMs = STALL_MS): Promise<ArrayBuffer> {
   const { signal } = controller
   let idle: ReturnType<typeof setTimeout> | undefined
   const fail = () => controller.abort()
   const progress = () => {
     clearTimeout(idle)
-    if (!signal.aborted) idle = setTimeout(fail, STALL_MS)
+    if (!signal.aborted) idle = setTimeout(fail, stallMs)
   }
   const overall = setTimeout(fail, DOWNLOAD_MS)
   let cancelled!: () => void
@@ -18,8 +19,24 @@ export async function fetchGuardian(url: string, controller: AbortController, re
     if (signal.aborted) cancelled()
     else signal.addEventListener('abort', cancelled, { once: true })
   })
-  const transfer = async () => {
+  try {
     progress()
+    const bytes = await Promise.race([transfer(progress), abort])
+    if (!(bytes instanceof ArrayBuffer) || bytes.byteLength < 20 || bytes.byteLength > MAX_MODEL_BYTES) throw new Error('茶宠模型大小无效')
+    const header = new DataView(bytes)
+    if (header.getUint32(0,true) !== 0x46546c67 || header.getUint32(4,true) !== 2 ||
+        header.getUint32(8,true) !== bytes.byteLength) throw new Error('茶宠模型文件不完整')
+    return bytes
+  } finally {
+    clearTimeout(idle)
+    clearTimeout(overall)
+    signal.removeEventListener('abort',cancelled)
+  }
+}
+
+export function fetchGuardian(url: string, controller: AbortController, retry: boolean): Promise<ArrayBuffer> {
+  const {signal} = controller
+  return download(controller, async progress => {
     const response = await fetch(url, { signal, cache: retry ? 'reload' : 'default' })
     if (response.status !== 200) {
       void response.body?.cancel().catch(() => {})
@@ -53,18 +70,35 @@ export async function fetchGuardian(url: string, controller: AbortController, re
       offset += chunk.length
     }
     return merged.buffer
-  }
+  })
+}
 
-  try {
-    const bytes = await Promise.race([transfer(),abort])
-    if (bytes.byteLength < 20 || bytes.byteLength > MAX_MODEL_BYTES) throw new Error('茶宠模型大小无效')
-    const header = new DataView(bytes)
-    if (header.getUint32(0,true) !== 0x46546c67 || header.getUint32(4,true) !== 2 ||
-        header.getUint32(8,true) !== bytes.byteLength) throw new Error('茶宠模型文件不完整')
-    return bytes
-  } finally {
-    clearTimeout(idle)
-    clearTimeout(overall)
-    signal.removeEventListener('abort',cancelled)
-  }
+// 一些 WebView 通过 fetch 获取 .glb 时反复收到不完整的响应。只在手机重试失败
+// 后换用原件入口和 XHR。仍校验 GLB 的魔数、版本、声明长度和响应范围。
+export function fetchCompatibleGuardian(url: string, controller: AbortController): Promise<ArrayBuffer> {
+  const {signal} = controller
+  return download(controller, progress => new Promise<ArrayBuffer>((resolve, reject) => {
+    if (signal.aborted) return reject(new Error('茶宠下载已取消'))
+    const request = new XMLHttpRequest()
+    request.open('GET', url)
+    request.responseType = 'arraybuffer'
+    const cancel = () => request.abort()
+    request.onprogress = event => {
+      if (event.loaded > MAX_MODEL_BYTES || event.total > MAX_MODEL_BYTES) controller.abort()
+      else progress()
+    }
+    request.onerror = request.onabort = () => reject(new Error('茶宠原件下载中断'))
+    request.onload = () => {
+      const data = request.response
+      const range = request.getResponseHeader('Content-Range')
+      const size = data?.byteLength
+      const whole = size && range === 'bytes 0-' + (size - 1) + '/' + size
+      if (request.status !== 200 && !(request.status === 206 && whole)) {
+        reject(new Error('茶宠原件 HTTP ' + request.status))
+      } else resolve(data)
+    }
+    request.onloadend = () => signal.removeEventListener('abort', cancel)
+    signal.addEventListener('abort', cancel, {once:true})
+    request.send()
+  }), 15000)
 }

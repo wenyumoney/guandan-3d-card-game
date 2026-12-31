@@ -21,7 +21,7 @@ function sessionAt(localSeat: Seat) {
     onPlay: (cb: typeof play) => { play = cb },
     onPass: vi.fn(), onHint: vi.fn(), onSort: vi.fn(), onClear: vi.fn(), setTurn: vi.fn(),
     setCounts: vi.fn(), setLevels: vi.fn(), setSeatNames: vi.fn(), setRoomCode: vi.fn(),
-    setTrickLog: vi.fn(), hideBanner: vi.fn(), showBanner: vi.fn(), message: vi.fn(),
+    setTrickLog: vi.fn(), setTribute: vi.fn(), closeTribute: vi.fn(), hideBanner: vi.fn(), showBanner: vi.fn(), message: vi.fn(),
     setControls: vi.fn(), chooseCombo: (_: string, choices: { key: string }[]) => choices[0]?.key,
   }
   const hand = {

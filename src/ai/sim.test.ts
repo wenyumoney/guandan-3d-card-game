@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest'
+import { describe, it, expect, vi } from 'vitest'
 import { remainingCards, dealUnseen, pruneCandidates, decideHard } from './sim'
 import { decideHeuristic, type AIContext } from './ai'
 import { mulberry32 } from '../core/rng'
@@ -75,6 +75,31 @@ describe('候选剪枝 pruneCandidates', () => {
 
 describe('decideHard 决策质量（固定 seed + 固定确定化数，带启发式基准=生产路径）', () => {
   const hard = (c: AIContext) => decideHard(c, { ...OPTS, baseline: decideHeuristic(c, 'hard') })
+
+  it('计算超时仍拦截领出 A 且只剩三张的对手', () => {
+    const c = ctx({
+      hand: [C('S','9'), C('H','9'), C('C','9'), C('D','9'), C('C','3')],
+      table: single(14), leader: 1, handCounts: [5,3,27,27],
+    })
+    const baseline = decideHeuristic(c, 'hard')
+    expect(baseline?.combo.type).toBe('bomb')
+    expect(decideHard(c, { deadlineMs: 0, baseline })).toEqual(baseline)
+  })
+
+  it('计算超时仍用大王挡住报单的下家', () => {
+    const c = ctx({
+      hand: [C('S','7'), C('H','9'), C('S','J'), C('H','Q'), C('S','2'), C('JOKER','bj'), C('S','3')],
+      seat: 2, table: single(6), leader: 1, handCounts: [8,13,7,1], rng: mulberry32(11),
+    })
+    const baseline = decideHeuristic(c, 'hard')
+    expect(baseline?.combo).toEqual(single(18))
+    // 前四副不读时钟，此后每次读时钟前进 1ms，稳定复现第十五副后到期。
+    let time = 0
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => time++)
+    try {
+      expect(decideHard(c, { deadlineMs: 12, baseline })).toEqual(baseline)
+    } finally { clock.mockRestore() }
+  })
 
   it('领牌可一手出完时无需采样，零时间预算也不会拆炸或把带配五炸降为三带对', () => {
     const threes = [C('S', '9'), C('C', '9'), C('D', '9')]

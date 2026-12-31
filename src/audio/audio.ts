@@ -3,7 +3,7 @@ import { DEFAULT_MUSIC_VOLUME, DEFAULT_FX_VOLUME } from '../app/prefs'
 import type { Seat } from '../core/deal'
 import { Foley } from './Foley'
 import { Rain } from './Rain'
-import { WechatMusic, type MusicState } from './WechatMusic'
+import { WechatMusic, type MusicOutput, type MusicState } from './WechatMusic'
 import { defaultTrack, tracks, type MusicTrack } from './tracks'
 import type { HandGesture } from '../render/HandView'
 
@@ -19,6 +19,9 @@ export interface AudioApi {
   setRainVolume(v: number): void
   getMix(): Partial<ReturnType<Foley['getState']> & Rain['state']> & { master: number; music: number; context: AudioContextState | 'idle' }
   retryMusic?: () => void
+  musicOutput?: () => MusicOutput
+  selectMusicOutput?: (output: MusicOutput) => void
+  recoverSound?: () => void
   startBgm(): void
   stopBgm(): void
   deal(speed?: number, progress?: () => number): void
@@ -58,8 +61,11 @@ export function createAudio(onMusicError?: () => void, onMusicState?: (s: MusicS
   let musicNeedsGesture = false
   let musicRetried = false
   let nativeMusic = false
-  const wechat = /MicroMessenger/i.test(navigator.userAgent)
-    ? new WechatMusic(() => ctx, state => onMusicState?.(state)) : undefined
+  let recovering = false
+  let bypassFoleyFetch = false
+  // 部分安卓浏览器在接入 MediaElementSource 后会无声，即使并非从微信进入。
+  const wechat = /MicroMessenger|Android|HarmonyOS|OpenHarmony|iPhone|iPad|iPod/i.test(navigator.userAgent)
+    ? new WechatMusic(() => ctx, state => onMusicState?.(state), () => sounds?.allowCompatibility()) : undefined
 
   const masterGain = (): number => muted || document.hidden ? 0 : 0.9 * volume
 
@@ -73,7 +79,7 @@ export function createAudio(onMusicError?: () => void, onMusicState?: (s: MusicS
       nativeMusic = false
       loadedTrack = undefined
       musicRetried = false
-      sounds = rain = undefined
+      clearSounds()
       clearTimeout(switchTimer)
       switchTimer = undefined
     }
@@ -90,7 +96,7 @@ export function createAudio(onMusicError?: () => void, onMusicState?: (s: MusicS
       const output = audio.createGain()
       output.gain.value = masterGain()
       // 只让密集叠加的峰值触发限制，常规抽牌与擦过桌面的弱音保持原动态。
-      if (typeof audio.createDynamicsCompressor === 'function') {
+      if (!recovering && typeof audio.createDynamicsCompressor === 'function') {
         const limiter = audio.createDynamicsCompressor()
         limiter.threshold.value = -5
         limiter.knee.value = 4
@@ -100,7 +106,7 @@ export function createAudio(onMusicError?: () => void, onMusicState?: (s: MusicS
         output.connect(limiter)
         limiter.connect(audio.destination)
       } else output.connect(audio.destination)
-      sounds = new Foley(audio, output, wechat ? 'low' : 'high')
+      sounds = new Foley(audio, output, !!wechat, recovering, bypassFoleyFetch)
       rain = new Rain(audio, output)
       master = output
       ctx = audio
@@ -260,6 +266,34 @@ export function createAudio(onMusicError?: () => void, onMusicState?: (s: MusicS
     if (!music || music.paused || music.error) syncMusic()
   }
 
+  function clearSounds() {
+    sounds = rain = undefined
+  }
+
+  // 仅由显式“恢复声音”手势触发。部分 WebView 切回来后仍报告 running，
+  // 但输出端已失效。断开旧总线，使用精简的新上下文，避免复用损坏的节点。
+  function recoverSound(): void {
+    if (!wechat || !masterGain()) return
+    const bank = sounds?.getState().bank
+    bypassFoleyFetch = bank === 'loading' || bank === 'error'
+    recovering = true
+    wechat.resetOutput()
+    const old = ctx
+    master?.disconnect()
+    sounds?.mix(0, false)
+    rain?.mix(0)
+    ctx = master = null
+    clearSounds()
+    nativeMusic = false
+    try { void old?.close?.()?.catch(() => {}) } catch { /* 已被系统回收 */ }
+    ensure()
+    resumeContext()
+    bgmOn = true
+    syncMusic()
+    if (!ctx) wechat.retry()
+    sounds?.testSound()
+  }
+
   // 微信可能在首次触控后才开放媒体能力。只补试已经请求的声音，不替未操作的玩家开播。
   document.addEventListener('WeixinJSBridgeReady', () => {
     if (bgmOn && masterGain()) unlock()
@@ -267,6 +301,9 @@ export function createAudio(onMusicError?: () => void, onMusicState?: (s: MusicS
 
   return {
     unlock,
+    musicOutput: wechat ? () => wechat.output : undefined,
+    selectMusicOutput: wechat ? output => { ensure(); resumeContext(); wechat.selectOutput(output) } : undefined,
+    recoverSound: wechat ? recoverSound : undefined,
     retryMusic: wechat ? () => { ensure(); resumeContext(); wechat.retry(true) } : undefined,
     setMuted(m) {
       muted = m

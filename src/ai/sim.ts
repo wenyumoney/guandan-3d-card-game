@@ -15,7 +15,7 @@ import { SEATS, partnerOf, teamOf, type Seat } from '../core/deal'
 import { levelGain } from '../core/scoring'
 import { mulberry32, shuffleInPlace } from '../core/rng'
 import { type AIContext } from './ai'
-import { counterBomb, economicalMoves, finishWhileFollowing } from './tactics'
+import { counterBomb, economicalMoves, finishWhileFollowing, opponentClose } from './tactics'
 import { remainingCards } from './memory'
 
 export { remainingCards } from './memory'
@@ -382,6 +382,13 @@ export function decideHard(ctx: AIContext, opts: SimOptions = {}): Move | null {
   let best = 0
   for (let i = 1; i < cands.length; i++) if (totals[i] > totals[best]) best = i // 平分取先者（弱着法在前）
   if (!hasBase) return cands[best]
+  // 手机负载较高时，限时内可能只算了几副。对手即将走完时，不能让
+  // 未完成的模拟把已经选定的封顶单张或防守炸弹改成过牌。
+  const cover = opts.baseline?.combo
+  if (det < maxDet && !cands[best] && ctx.table && ctx.leader !== partnerOf(ctx.seat) &&
+      cover && opponentClose(ctx, 3) && (isBomb(cover) || (cover.type === 'single' && cover.rank === BIG_JOKER_POWER))) {
+    return cands[baseIdx]
+  }
   // 有基准：MC 最优须显著好于基准才改走（下限=基准，噪声不劣化）
   return totals[best] - totals[baseIdx] > BASELINE_MARGIN * det ? cands[best] : cands[baseIdx]
 }

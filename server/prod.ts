@@ -105,6 +105,20 @@ async function serveAsset(req: IncomingMessage, res: ServerResponse, filename: s
   catch { res.destroy() }
 }
 
+// 仅在移动端常规加载失败后使用。独立地址和 MIME 避免重用残缺的媒体缓存，
+// 以原始字节读取同一份文件，不额外复制模型、音乐或音效库。
+const compatibilityFiles = new Map([
+  ['/compat/guardians.bin', 'models/guardians.glb'],
+  ['/compat/teahouse-foley.bin', 'audio/teahouse-foley.wav'],
+  ['/compat/misty-bridge-mobile.bin', 'audio/misty-bridge-mobile.mp3'],
+  ['/compat/night-table-mobile.bin', 'audio/night-table-mobile.mp3'],
+])
+
+export function serveMobileAsset(req: IncomingMessage, res: ServerResponse, directory: string) {
+  const file = compatibilityFiles.get((req.url ?? '').split('?')[0])
+  if (file) return serveAsset(req, res, join(directory, file), '.bin')
+}
+
 // 升级后的套接字由 ws 管理。只关 HTTP 会让心跳定时器和房间留在进程里。
 class TableServer extends Server {
   private readonly sockets = new WebSocketServer({ server: this, maxPayload: 16384 })
@@ -138,6 +152,8 @@ export function createProductionServer(directory = DIST, stateDir?: string) {
       return
     }
 
+    const mobile = serveMobileAsset(req, res, directory)
+    if (mobile) return mobile
     const filename = join(directory, path)
     const extension = extname(path).toLowerCase()
     if (assets.has(extension)) return serveAsset(req, res, filename, extension)

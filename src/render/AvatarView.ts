@@ -4,16 +4,20 @@ import type { Seat } from '../core/deal'
 import { playFootprint, SEAT_POS } from './Table'
 import { makePlinth } from './Joinery'
 import { finishGuardians } from './Finishes'
-import { fetchGuardian } from './GuardianDownload'
+import { fetchCompatibleGuardian, fetchGuardian } from './GuardianDownload'
 import { makeStandbyGuardians } from './StandbyGuardians'
 import { cardBackTexture, guardianFootprint } from './textures'
 import { CARD_H, CARD_W, stock } from './CardMesh'
 
 export type Guardian = 1 | 2 | 3
+export type ModelStatus = 'loading' | 'standby' | 'standard' | 'detail'
 
 export interface AvatarView {
   readonly ready: Promise<boolean>
   onReady(cb: () => void): () => void
+  modelStatus(): ModelStatus
+  onModelStatus(cb: () => void): () => void
+  retryModels(): Promise<boolean>
   setHighQuality(enabled: boolean): void
   cover(enabled: boolean): void
   pick(ray: THREE.Raycaster): Guardian | undefined
@@ -31,7 +35,7 @@ export interface AvatarView {
   setTurn(seat: number, counts: number[]): void
   isVisible(): boolean
   isLoaded(): boolean
-  detailState(): { detailedReady: boolean; usingDetail: boolean; usingStandby: boolean }
+  detailState(): { modelStatus: ModelStatus; detailedReady: boolean; usingDetail: boolean; usingStandby: boolean }
   getGroup(): THREE.Group
   getInstances(): THREE.Object3D[]
   update(dt: number, speed?: number): void
@@ -335,6 +339,8 @@ export function createAvatarView(scene: THREE.Scene, prepare: (model: THREE.Grou
   let disposed = false
   const reduced = matchMedia('(prefers-reduced-motion: reduce)')
   const listeners = new Set<() => void>()
+  const statusListeners = new Set<() => void>()
+  const mobile = matchMedia('(pointer: coarse)').matches || /Android|iPhone|iPad|MicroMessenger/i.test(globalThis.navigator?.userAgent ?? '')
   const release = (tree: THREE.Object3D, ownedTextures = false): void => {
     const geometries = new Set<THREE.BufferGeometry>()
     const materials = new Set<THREE.Material>()
@@ -365,10 +371,24 @@ export function createAvatarView(scene: THREE.Scene, prepare: (model: THREE.Grou
   const loader = new GLTFLoader()
   const standard: ModelSlot = {file:'guardians.glb'}
   const fine: ModelSlot = {file:'guardians-detail.glb', detailed:true}
+  let menuRetry: ReturnType<typeof setTimeout> | undefined
   let standby: SetOfRigs | undefined
   let displayed: SetOfRigs | undefined
   const rig = (model: THREE.Group) => ([1,2,3] as const).map(seat => playerRig(model,seat,backs,shade))
   const preferred = () => (shown || highQuality ? fine.ready : undefined) ?? standard.ready
+
+  function modelStatus(): ModelStatus {
+    if (displayed && displayed === fine.ready) return 'detail'
+    if (displayed && displayed === standard.ready) return 'standard'
+    return standard.pending || ((shown || highQuality) && fine.pending) ? 'loading' : 'standby'
+  }
+  let lastStatus: ModelStatus = 'loading'
+  function reportStatus() {
+    const next = modelStatus()
+    if (next === lastStatus) return
+    lastStatus = next
+    for (const notify of statusListeners) notify()
+  }
 
   function arrange(keepMotion = false) {
     let next = preferred()
@@ -394,6 +414,7 @@ export function createAvatarView(scene: THREE.Scene, prepare: (model: THREE.Grou
       if (cover || keepMotion) p.update(t, 0, active, counts[p.seat], reduced.matches, 1, cover, fold)
     }
     if (cover || keepMotion) group.updateMatrixWorld(true)
+    reportStatus()
   }
 
   async function parseModel(bytes: ArrayBuffer, path: string) {
@@ -412,11 +433,23 @@ export function createAvatarView(scene: THREE.Scene, prepare: (model: THREE.Grou
     return Promise.race([parse, deadline]).finally(() => clearTimeout(timer))
   }
 
-  async function loadRigs(slot: ModelSlot, controller: AbortController, retry: boolean): Promise<SetOfRigs | undefined> {
+  async function loadRigs(slot: ModelSlot, retry: boolean): Promise<SetOfRigs | undefined> {
     const directory = import.meta.env.BASE_URL + 'models/'
-    const bytes = await fetchGuardian(directory + slot.file, controller, retry)
-    if (disposed) return
-    const model = await parseModel(bytes, directory)
+    const controller = slot.controller = new AbortController()
+    let model: THREE.Group
+    try {
+      const bytes = await fetchGuardian(directory + slot.file, controller, retry)
+      if (disposed) return
+      model = await parseModel(bytes, directory)
+    } catch (error) {
+      // 普通下载和强制重载都失败后才切换，避免正常设备多传一份模型。
+      // 原控制器可能已超时。新控制器仍属于同一次加载，反复点重试不会并发。
+      if (!mobile || !retry || slot.detailed || disposed || preferred()) throw error
+      const fallback = slot.controller = new AbortController()
+      const raw = await fetchCompatibleGuardian(import.meta.env.BASE_URL + 'compat/guardians.bin', fallback)
+      if (disposed) return
+      model = await parseModel(raw, directory)
+    }
     let releaseFinish: (() => void) | undefined
     let retained = false
     try {
@@ -438,10 +471,10 @@ export function createAvatarView(scene: THREE.Scene, prepare: (model: THREE.Grou
   function load(slot: ModelSlot): Promise<boolean> {
     if (disposed || slot.ready) return Promise.resolve(!disposed && !!slot.ready)
     if (slot.pending) return slot.pending
-    const controller = slot.controller = new AbortController()
+    if (slot === standard) clearTimeout(menuRetry)
     const retry = !!slot.attempted
     slot.attempted = true
-    slot.pending = loadRigs(slot, controller, retry).then(result => {
+    slot.pending = loadRigs(slot, retry).then(result => {
       if (!result) return false
       slot.ready = result
       if (preferred() !== displayed) arrange(true)
@@ -451,12 +484,23 @@ export function createAvatarView(scene: THREE.Scene, prepare: (model: THREE.Grou
       if (!disposed) {
         const message = slot.detailed ? '精细模型未能载入，保留当前角色。' : '茶宠模型未能载入，保留牌桌模式。'
         console.warn(message, error instanceof Error ? error.message : '')
+        // 手机停留在封面也有一次自恢复机会。进桌、切画质或手动重试优先。
+        if (mobile && slot === standard && !retry && !group.visible) {
+          menuRetry = setTimeout(() => {
+            const menu = globalThis.document?.getElementById('menu')
+            if (menu && !document.hidden && !menu.classList.contains('viewing') && !disposed && !preferred()) {
+              void load(standard)
+            }
+          }, 2000)
+        }
       }
       return false
     }).finally(() => {
       slot.pending = undefined
       slot.controller = undefined
+      reportStatus()
     })
+    reportStatus()
     return slot.pending
   }
   void load(standard)
@@ -472,6 +516,14 @@ export function createAvatarView(scene: THREE.Scene, prepare: (model: THREE.Grou
       if (!ok && group.visible && !cover && !shown) void load(standard)
     })
     else void load(standard)
+  }
+
+  function retryModels() {
+    const regular = load(standard)
+    if (!shown && !highQuality) return regular
+    const precise = load(fine)
+    // 两个文件互不依赖，任意一个成功即可继续。
+    return Promise.race([regular.then(ok => ok || precise), precise.then(ok => ok || regular)])
   }
 
   function recover(slot: ModelSlot) {
@@ -500,10 +552,17 @@ export function createAvatarView(scene: THREE.Scene, prepare: (model: THREE.Grou
       listeners.add(cb)
       return () => { listeners.delete(cb) }
     },
+    modelStatus,
+    onModelStatus(cb) {
+      statusListeners.add(cb)
+      return () => { statusListeners.delete(cb) }
+    },
+    retryModels,
     setHighQuality(enabled) {
       const changed = highQuality !== enabled
       highQuality = enabled
       if (changed && fine.ready && !shown) arrange(true)
+      else if (changed) reportStatus()
       if (enabled) {
         void load(standard)
         void load(fine)
@@ -534,10 +593,7 @@ export function createAvatarView(scene: THREE.Scene, prepare: (model: THREE.Grou
       angle = seat === 3 ? .225 : -.225
       arrange()
       if (!seat) return Promise.resolve(!!standard.ready)
-      const regular = load(standard)
-      const precise = load(fine)
-      // 两个文件互不依赖，任意一个成功即可开始鉴赏。
-      return Promise.race([regular.then(ok => ok || precise), precise.then(ok => ok || regular)])
+      return retryModels()
     },
     holdFan(visible) { if (shown) folded = !visible },
     rotate(delta, velocity = 0) {
@@ -583,6 +639,7 @@ export function createAvatarView(scene: THREE.Scene, prepare: (model: THREE.Grou
     isVisible: () => group.visible,
     isLoaded: () => !!displayed && displayed !== standby,
     detailState: () => ({
+      modelStatus: modelStatus(),
       detailedReady: !!fine.ready,
       usingDetail: !!fine.ready && displayed === fine.ready,
       usingStandby: !!standby && displayed === standby,
@@ -606,10 +663,12 @@ export function createAvatarView(scene: THREE.Scene, prepare: (model: THREE.Grou
     },
     dispose() {
       disposed = true
+      clearTimeout(menuRetry)
       scene.remove(group)
       globalThis.document?.removeEventListener('visibilitychange', resume)
       globalThis.window?.removeEventListener('online', resume)
       listeners.clear()
+      statusListeners.clear()
       for (const slot of [standard,fine]) {
         slot.controller?.abort()
         if (slot.ready) release(slot.ready.model, true)

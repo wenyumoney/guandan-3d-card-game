@@ -1,6 +1,8 @@
 import { loadPrefs, savePrefs } from '../app/prefs'
 import { defaultTrack, tracks, type MusicTrack } from './tracks'
+import { compatibleAudio } from './readAudio'
 
+export type MusicOutput = 'native' | 'decoded'
 export type MusicState = 'off' | 'starting' | 'playing' | 'backup' | 'retry'
 
 // 微信中即使 Web Audio 存在，媒体接线也可能失败或静默。优先让媒体元素独立播放。
@@ -17,12 +19,41 @@ export class WechatMusic {
   private voice?: { source: AudioBufferSourceNode; gain: GainNode; start: number }
   private offset = 0
   private attempt = 0
+  private allowCompatibility = false
+  private interrupted = false
+  private bypassFetch = false
   private state: MusicState = 'off'
 
-  constructor(private context: () => AudioContext | null, private notify: (state: MusicState) => void) {}
+  constructor(private context: () => AudioContext | null, private notify: (state: MusicState) => void,
+    private onMediaFailure: () => void) {}
+
+  get output(): MusicOutput { return this.alternate ? 'decoded' : 'native' }
+
+  resetOutput() {
+    this.allowCompatibility = true
+    this.bypassFetch = this.interrupted
+    this.stop()
+    this.volume = 0
+    // 原生媒体的进度并不能证明扬声器有声。恢复时先改走解码通道，
+    // 不覆盖玩家为下一次打开页面保存的选项。无混音器时 retry 会回到媒体。
+    this.alternate = true
+    this.discard()
+    this.status('off')
+  }
+
+  selectOutput(output: MusicOutput) {
+    this.stop()
+    this.discard()
+    this.buffer = undefined
+    this.alternate = output === 'decoded' && !!this.context()
+    savePrefs({ wechatMusicBackup: this.alternate })
+    this.status('off')
+    if (this.volume) this.play()
+  }
 
   private status(state: MusicState) {
     if (this.state === state && state !== 'off') return
+    if (state !== 'off') this.interrupted = state === 'starting' || state === 'retry'
     this.state = state
     this.notify(state)
   }
@@ -38,6 +69,7 @@ export class WechatMusic {
       this.buffer = undefined
       this.offset = 0
       this.track = track
+      this.interrupted = this.bypassFetch = false
       this.status('off')
     }
     this.volume = volume
@@ -121,6 +153,9 @@ export class WechatMusic {
       return
     }
     this.discard()
+    // 原生播放失效后，普通请求也失败时才取一次独立原件，沿用当前已解锁的上下文。
+    this.allowCompatibility = true
+    this.onMediaFailure()
     this.alternate = true
     this.play()
   }
@@ -151,7 +186,10 @@ export class WechatMusic {
         })
         media.addEventListener('timeupdate', () => {
           if (media !== this.player || !this.volume || media.paused || !media.currentTime) return
-          this.status('playing')
+          // 媒体时钟会正常前进，但某些内核自动将播放元素的音量置零。
+          // 应用自身静音时 volume 已为零，不切换播放器或更改用户设置。
+          if (media.muted || media.volume === 0) this.fallback()
+          else this.status('playing')
         })
         document.body.appendChild(media)
         this.player = media
@@ -213,14 +251,32 @@ export class WechatMusic {
         progress()
         // 原生播放器可能只缓存了 MP3 开头一段。内嵌浏览器复用同一 URL 时，
         // 即使报告 200 也可能只返回这段残缺数据。解码请求使用独立地址，且不复用缓存。
-        const response = await fetch(this.url + '?playback=decoded', {
-          signal: request.signal, priority: 'high', cache: 'no-store',
-        })
-        if (!response.ok || response.status === 206) throw Error('配乐读取失败')
-        const bytes = await musicBytes(response, progress)
+        const compat = () => compatibleAudio(tracks[this.track].mobile.replace(/\.mp3$/, ''), request.signal)
+        let bytes: ArrayBuffer
+        if (this.bypassFetch) {
+          // 旧请求仍卡住或已出错，用户主动恢复时不再从相同入口等待整轮超时。
+          this.bypassFetch = false
+          bytes = await compat()
+        } else {
+          try {
+            const response = await fetch(this.url + '?playback=decoded', {
+              signal: request.signal, priority: 'high', cache: 'no-store',
+            })
+            if (!response.ok || response.status === 206) throw Error('配乐读取失败')
+            bytes = await musicBytes(response, progress)
+          } catch (error) {
+            if (!this.allowCompatibility || request !== this.request) throw error
+            progress()
+            bytes = await compat()
+          }
+        }
         if (request !== this.request) return
         // 24 kHz 立体声的最长曲目约 23 MiB。只留当前一首，避免占用双倍解码内存。
-        const decoder = typeof OfflineAudioContext === 'function' ? new OfflineAudioContext(2, 1, 24000) : ctx
+        let decoder: BaseAudioContext = ctx
+        // 内嵌浏览器可能暴露了构造函数但不支持离线上下文。
+        try {
+          if (typeof OfflineAudioContext === 'function') decoder = new OfflineAudioContext(2, 1, 24000)
+        } catch { /* 直接由播放上下文解码 */ }
         progress()
         const buffer = await decoder.decodeAudioData(bytes)
         if (request !== this.request) return
